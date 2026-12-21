@@ -85,6 +85,12 @@ def _sanitize_branch(branch):
     return branch or 'unknown'
 
 
+def _get_env_value(name):
+    # CrossSmudge workflows set CROSSSMUDGE_*; upstream CrossInk tooling and
+    # tests set CROSSINK_*. Accept both, as scripts/git_branch.py does.
+    return os.environ.get(f'CROSSSMUDGE_{name}') or os.environ.get(f'CROSSINK_{name}')
+
+
 def _get_firmware_device_type(env):
     return _get_project_option(env, 'custom_firmware_device_type') or env['PIOENV']
 
@@ -93,12 +99,12 @@ def _get_rc_artifact_name(project_dir, env):
     device_type = _get_firmware_device_type(env)
     branch = (
         _get_project_option(env, 'custom_rc_branch')
-        or os.environ.get('CROSSSMUDGE_RC_BRANCH')
+        or _get_env_value('RC_BRANCH')
         or _get_git_branch(project_dir)
     )
     short_hash = (
         _get_project_option(env, 'custom_rc_hash')
-        or os.environ.get('CROSSSMUDGE_RC_HASH')
+        or _get_env_value('RC_HASH')
         or _get_git_value(
         project_dir,
         'rev-parse',
@@ -113,12 +119,12 @@ def _get_rc_artifact_name(project_dir, env):
 
 
 def _is_rc_artifact_build(env):
-    flag = _get_project_option(env, 'custom_rc_artifacts') or os.environ.get('CROSSSMUDGE_RELEASE_VERSION')
+    flag = _get_project_option(env, 'custom_rc_artifacts') or _get_env_value('RELEASE_VERSION')
     return str(flag).strip().lower() in {'1', 'true', 'yes', 'on'}
 
 
 def _get_release_version(env):
-    version = _get_project_option(env, 'custom_release_version') or os.environ.get('CROSSSMUDGE_RELEASE_VERSION')
+    version = _get_project_option(env, 'custom_release_version') or _get_env_value('RELEASE_VERSION')
     if not version:
         return None
     version = version.strip()
