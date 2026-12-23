@@ -3,6 +3,9 @@
 
 namespace UrlUtils {
 
+// Omit query tokens, fragments, and credentials from diagnostic URLs.
+std::string forLog(const std::string& url);
+
 /**
  * Check if URL uses HTTPS protocol
  */
@@ -29,5 +32,16 @@ std::string encodeUnsafeUrlChars(const std::string& url);
  * Otherwise, it's relative to the server URL.
  */
 std::string buildUrl(const std::string& serverUrl, const std::string& path);
+
+// Resolve a root-relative catalog path against the HTTP request's origin.
+// Leaves absolute URLs and protocol-relative/network-path references unchanged.
+bool resolveServerPath(std::string& path, const std::string& requestUrl);
+
+// Resolve an HTTP document link (including query-only and parent references).
+// Unlike buildUrl's directory join, a relative link replaces the base filename.
+std::string resolveReference(const std::string& baseUrl, const std::string& reference);
+
+// Captive-portal checks use a foreign DNS host; IP, .local and single-label hosts stay local.
+bool isForeignHost(const char* hostHeader);
 
 }  // namespace UrlUtils

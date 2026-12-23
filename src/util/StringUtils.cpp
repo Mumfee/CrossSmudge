@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cstdio>
 
 namespace {
 
@@ -39,10 +40,9 @@ size_t findSafeExtensionStart(const std::string& name) {
     return std::string::npos;
   }
 
-  for (size_t i = dot + 1; i < name.size(); i++) {
-    if (!std::isalnum(static_cast<unsigned char>(name[i]))) {
-      return std::string::npos;
-    }
+  if (std::any_of(name.begin() + dot + 1, name.end(),
+                  [](const char ch) { return !std::isalnum(static_cast<unsigned char>(ch)); })) {
+    return std::string::npos;
   }
 
   return dot;
@@ -108,6 +108,17 @@ std::string sanitizeFilename(const std::string& name, size_t maxBytes) {
   }
 
   return sanitizeFilenamePart(name, maxBytes);
+}
+
+void formatByteSize(const size_t bytes, char* const buffer, const size_t bufferSize) {
+  if (bufferSize == 0) return;
+  if (bytes >= 1024 * 1024) {
+    snprintf(buffer, bufferSize, "%.1f MB", static_cast<double>(bytes) / (1024.0 * 1024.0));
+  } else if (bytes >= 1024) {
+    snprintf(buffer, bufferSize, "%.0f KB", static_cast<double>(bytes) / 1024.0);
+  } else {
+    snprintf(buffer, bufferSize, "%zu B", bytes);
+  }
 }
 
 }  // namespace StringUtils

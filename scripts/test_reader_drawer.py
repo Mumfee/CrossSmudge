@@ -42,7 +42,7 @@ def check_drawer(program: Path, orientation: int) -> None:
         state = work / "fs_/.crosspoint"
         state.mkdir(parents=True)
         shutil.copy2(ROOT / "test/epubs/test_reader_rendering_matrix.epub", work / "fs_/book.epub")
-        (state / "crossink-settings.json").write_text(json.dumps({"orientation": orientation}))
+        (state / "crosssmudge-settings.json").write_text(json.dumps({"orientation": orientation}))
         (state / "state.json").write_text(json.dumps({
             "openEpubPath": "/book.epub", "lastSleepFromReader": True, "showBootScreen": False,
         }))
@@ -59,7 +59,7 @@ def check_drawer(program: Path, orientation: int) -> None:
                    CROSSPOINT_SIM_SCREENSHOTS=f"5000:{screenshot}")
         result = subprocess.run([str(program)], cwd=work, env=env, capture_output=True, text=True, timeout=20)
         output = result.stdout + result.stderr
-        if result.returncode or "Entering activity: EpubReaderTouchMenu" not in output:
+        if result.returncode or "Entering activity: EpubReaderDrawer" not in output:
             raise AssertionError(f"Reader drawer did not open\n{output}")
         groups = rule_groups(screenshot)
         if groups != 1:

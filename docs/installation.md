@@ -7,13 +7,19 @@ nav_order: 2
 
 ## Supported Devices
 
-- Xteink X3, X4
+- Xteink X3 and X4
 - Xteink X4 Classic and X4 Pro
 - Seeed Studio Sticky
 
 Don't have a device yet? Get one directly from [Xteink](https://go.sjv.io/X4RGBb) or [Seeed Studio](https://www.seeedstudio.com/reTerminal-Sticky-p-6861.html?sensecap_affiliate=1Nxo3Gw&referring_service=link).
 
 Note: Your purchases using the above affiliate links help support ongoing development of Crossink.
+
+## Languages and hyphenation
+
+You can add menu languages and hyphenation packs without erasing your reader.
+Some devices keep installed packs on the SD card, so keep that card in the
+reader. See [Languages](./languages.md) for setup and recovery.
 
 ## Web Installation via USB
 
@@ -30,10 +36,13 @@ Keep the reader connected during the download-mode and flashing steps.
 
 ## USB Drive
 
-On X4 Pro, choose `Home > File Transfer > USB Drive` to expose the SD card to
-your computer. Eject the drive from the computer before disconnecting it; the
-reader restarts to Home when the drive is safely ejected or the cable is
-removed.
+On the X4 Classic and X4 Pro, you can plug the reader into your computer and use its SD card like a USB stick. This is handy for copying books and fonts.
+
+1. On the reader, go to **Home > File Transfer > USB Drive**.
+2. Connect the reader to your computer with a USB-C cable.
+3. When you are done, eject the drive on your computer first, then unplug the cable.
+
+The reader returns to the Home screen once the drive is ejected or the cable is removed.
 
 ## SD Card Firmware Update
 
@@ -42,6 +51,9 @@ removed.
 1. Download the `firmware-*.bin` file from the [CrossSmudge Releases](https://github.com/Mumfee/CrossSmudge/releases/latest).
 2. Place the downloaded `firmware-*.bin` file on your SD card. You can place this file anywhere.
 3. On your device, go to `Settings > System > SD Card Firmware Update` and navigate to the `.bin` file and update.
+4. Do not turn the reader off until the update finishes.
+
+If your reader already runs CrossSmudge, **Settings > System > Check for Updates** can also check for the latest version and install it over Wi-Fi.
 
 ## USB Locked Devices
 

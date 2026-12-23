@@ -1,11 +1,16 @@
 #pragma once
 #include <Arduino.h>
 #include <EInkDisplay.h>
+#ifndef SIMULATOR
+#include <freertos/FreeRTOS.h>
+#include <freertos/semphr.h>
+#endif
 
 class HalDisplay {
  public:
   using GrayscaleMode = freeink::GrayscaleMode;
   using GrayscaleCapabilities = freeink::GrayscaleCapabilities;
+  using GrayscaleBase = freeink::GrayscaleBase;
   GrayscaleCapabilities grayscaleCapabilities(GrayscaleMode mode = GrayscaleMode::Overlay) const;
   // Constructor with pin configuration
   HalDisplay();
@@ -29,6 +34,17 @@ class HalDisplay {
   // counter; otherwise the first two paints get promoted to FULL
   // (~770ms each on X3).
   void begin(bool seamless = false);
+  // Starts hardware initialization on SDMMC S3 boards; begin() joins it before
+  // applying wake policy. SPI boards keep their existing synchronous path.
+  void startBegin();
+
+  // Selected SDK driver identity; nullptr before display initialization.
+  const char* getControllerName() const;
+  const char* getPanelName() const;
+#if FREEINK_DEVICE_EEGO_A4
+  // Returns the saved median VCOM, or zero when the previous value was kept.
+  uint8_t calibrateVcom();
+#endif
 
   // Display dimensions
   static constexpr uint16_t DISPLAY_WIDTH = EInkDisplay::DISPLAY_WIDTH;
@@ -44,9 +60,23 @@ class HalDisplay {
                             bool fromProgmem = false) const;
 
   void displayBuffer(RefreshMode mode = RefreshMode::FAST_REFRESH, bool turnOffScreen = false);
+  void displayWindow(uint16_t x, uint16_t y, uint16_t width, uint16_t height, bool turnOffScreen);
+  // True only on the pinned SDK driver that bounds the monochrome waveform's scan.
+  bool supportsBoundedMonochromeWindow() const;
+  bool canUpdateGrayscaleWindow() const;
+  bool displayGrayscaleWindow(uint16_t x, uint16_t y, uint16_t width, uint16_t height);
   // Persistently invert panel output while leaving framebuffer drawing in its
   // normal logical colors.
   void setInverted(bool inverted);
+  // Called under RenderLock around book-page presentation, including its AA pass.
+  void setReaderRefresh(bool reading);
+  // Short-lived eligibility, not a request to reset the driver or skip resync.
+  bool hasPlainUiBaselineForReaderEntry();
+  void setOverlayFullTone(bool fullTone);
+  bool displayRetainedGrayscaleOverlay(uint16_t x, uint16_t y, uint16_t width, uint16_t height, bool restore);
+  // Restore the controller's old-image plane from the saved Quick Resume frame.
+  // Returns false when the SDK or panel cannot support a differential first paint.
+  bool restoreVisibleFrame();
   // Non-blocking refresh (shadow-free): starts the panel waveform and returns
   // while the panel refreshes on its own. The framebuffer must stay untouched
   // until waitRefreshComplete(), and the caller must rebuild the differential
@@ -55,17 +85,24 @@ class HalDisplay {
   void displayBufferAsync(RefreshMode mode = RefreshMode::FAST_REFRESH);
   // Block until a pending deferred refresh completes (no-op when none is).
   void waitRefreshComplete();
+#if FREEINK_DEVICE_PICCO
+  void powerOffBetweenFrames();
+#endif
   // True when displayBufferAsync() genuinely overlaps (panel driver defers);
   // false where it falls back to a blocking refresh.
   bool supportsAsyncRefresh() const;
   // True when the normal async refresh is equivalent to the panel's grayscale
   // base pass. X3 has a dedicated grayscale waveform and must stay blocking.
   bool supportsAsyncGrayscaleBase() const;
+  bool supportsDeferredGrayscaleBase() const;
+  bool displayGrayscaleBaseAsync(RefreshMode fallback);
   void refreshDisplay(RefreshMode mode = RefreshMode::FAST_REFRESH, bool turnOffScreen = false);
   bool isInverted() const;
 
   // Power management
   void deepSleep();
+  // Caller holds RenderLock; parks the controller without changing device sleep or frontlight.
+  void controllerIdle();
 
   // Access to frame buffer
   uint8_t* getFrameBuffer() const;
@@ -115,6 +152,17 @@ class HalDisplay {
   uint32_t getBufferSize() const;
 
  private:
+  void beginHardware();
+  bool hardwareReady = false;
+#if defined(FREEINK_DEVICE_X4PRO) && FREEINK_DEVICE_X4PRO && !defined(SIMULATOR)
+  bool lastPaintWasPlainUi = false;
+  bool readerRefresh = false;
+#endif
+  void rejectPlainUiBaseline();
+#ifndef SIMULATOR
+  StaticSemaphore_t beginDoneStorage{};
+  SemaphoreHandle_t beginDone = nullptr;
+#endif
   EInkDisplay einkDisplay;
 };
 

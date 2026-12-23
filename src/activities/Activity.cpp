@@ -1,8 +1,16 @@
 #include "Activity.h"
 
 #include "ActivityManager.h"
+#include "CrossPointState.h"
+#include "FilenameFontSystem.h"
+#include "GlobalActions.h"
+#include "reader/EpubReaderMenuModel.h"
 
-void Activity::onEnter() { LOG_DBG("ACT", "Entering activity: %s", name.c_str()); }
+void Activity::onEnter() {
+  LOG_DBG("ACT", "Entering activity: %s", name.c_str());
+  // Refresh an already-open face if storage changed. An unused fallback stays lazy.
+  filenameFontSystem.refreshIfLoaded(renderer);
+}
 
 void Activity::onExit() { LOG_DBG("ACT", "Exiting activity: %s", name.c_str()); }
 
@@ -12,7 +20,7 @@ RequestUpdateResult Activity::requestUpdateAndWait() { return activityManager.re
 
 void Activity::onGoHome(HomeMenuItem item) { activityManager.goHome(item); }
 
-void Activity::onSelectBook(const std::string& path) { activityManager.goToReader(path); }
+void Activity::onSelectBook(const std::string& path) { activityManager.goToSelectedBook(path); }
 
 void Activity::startActivityForResult(std::unique_ptr<Activity>&& activity, ActivityResultHandler resultHandler) {
   this->resultHandler = std::move(resultHandler);
@@ -27,3 +35,34 @@ void Activity::finishAfterBackPress() {
 }
 
 void Activity::finish() { activityManager.popActivity(); }
+
+bool Activity::handleFrontlightPanelResult(const FrontlightPanelResult& result) {
+  if (result.bookPath.empty() || result.action == FrontlightPanelAction::None) return false;
+  if (result.action != FrontlightPanelAction::SyncProgress &&
+      result.action != FrontlightPanelAction::NearbyPositionSync &&
+      result.action != FrontlightPanelAction::SendNearbyBook) {
+    return false;
+  }
+
+  // Book Sync already resumes the EPUB (or the book list in its override).
+  // Only Nearby actions should restore the Frontlight drawer.
+  if (result.action == FrontlightPanelAction::SyncProgress) return startGlobalSyncProgress();
+
+  // Home restores its drawer for Nearby actions.
+  const bool restoreHomeDrawer = isHomeActivity();
+  PendingOverlayResume resume;
+  resume.origin = PendingOverlayOrigin::Home;
+  resume.overlay = PendingOverlayType::FrontlightDrawer;
+  resume.selectedIndex = result.state.selectedAction;
+  resume.bookPath = result.bookPath;
+  resume.returnHomeAfterReaderFlow = result.action == FrontlightPanelAction::NearbyPositionSync;
+  if (result.action == FrontlightPanelAction::NearbyPositionSync) {
+    activityManager.goToReaderAndRunMenuAction(result.bookPath,
+                                               static_cast<uint8_t>(EpubReaderMenuAction::NEARBY_POSITION_SYNC));
+    if (restoreHomeDrawer) APP_STATE.setPendingOverlayResume(std::move(resume));
+    return true;
+  }
+  if (!activityManager.goToNearbyBookSend(result.bookPath, false)) return false;
+  if (restoreHomeDrawer) APP_STATE.setPendingOverlayResume(std::move(resume));
+  return true;
+}

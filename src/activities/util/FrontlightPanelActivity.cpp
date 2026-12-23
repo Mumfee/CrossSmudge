@@ -1,6 +1,7 @@
 #include "FrontlightPanelActivity.h"
 
 #include <CrossInkHalFrontlight.h>
+#include <FsHelpers.h>
 #include <GfxRenderer.h>
 #include <I18n.h>
 #include <Memory.h>
@@ -9,6 +10,7 @@
 #include <cstdio>
 
 #include "CrossPointSettings.h"
+#include "FilenameFontSystem.h"
 #include "MappedInputManager.h"
 #include "activities/ActivityManager.h"
 #include "activities/RenderLock.h"
@@ -16,6 +18,7 @@
 #include "activities/settings/SettingsActivity.h"
 #include "components/DrawerHandle.h"
 #include "components/HeaderDate.h"
+#include "components/ReaderBookSummary.h"
 #include "components/TouchHeaderBackButton.h"
 #include "components/UITheme.h"
 #include "components/UIThemeTokens.h"
@@ -25,6 +28,7 @@
 #include "components/icons/readingStatsIcons.h"
 #include "components/icons/tablerIcons.h"
 #include "components/icons/touchscreenStateIcons.h"
+#include "util/ReaderBookProgress.h"
 
 namespace fui = freeink::ui;
 
@@ -69,15 +73,22 @@ FrontlightPanelActivity::FrontlightPanelActivity(GfxRenderer& renderer, MappedIn
 
 void FrontlightPanelActivity::onEnter() {
   Activity::onEnter();
+  if (context.activeReaderBook) {
+    RenderLock lock(*this);
+    filenameFontSystem.refreshIfLoaded(renderer);
+  }
 
   // The HAL is the live source of truth; SETTINGS only mirrors it for boot.
   brightness = Frontlight.brightness();
   warmth = Frontlight.warmth();
-  lightOn = Frontlight.isOn();
+  observedLightOn = Frontlight.isOn();
   initialInversion = SETTINGS.screenInverted;
   initialTouchscreenDisabled = SETTINGS.disableReaderTouchscreen;
-  pendingTouchscreenDisabled = initialTouchscreenDisabled;
   mappedInput.setReaderTouchscreenOverride(true);
+  // Picco also locks touch outside readers. Keep this recovery panel usable,
+  // preserving an outer recovery session when the drawer is nested.
+  previousTouchscreenRecoveryOverride = mappedInput.isTouchscreenRecoveryOverrideEnabled();
+  mappedInput.setTouchscreenRecoveryOverride(true);
 
   uiReady = false;
   applySharedUiTheme(app, uiTarget);
@@ -96,23 +107,30 @@ void FrontlightPanelActivity::onEnter() {
 void FrontlightPanelActivity::onExit() {
   // Debounced persistence: one SPIFFS write on close, never per slider tick.
   const bool inversionChanged = initialInversion != static_cast<bool>(SETTINGS.screenInverted);
-  const bool touchscreenChanged = initialTouchscreenDisabled != pendingTouchscreenDisabled;
-  SETTINGS.disableReaderTouchscreen = pendingTouchscreenDisabled ? 1 : 0;
-  const bool frontlightChanged =
-      !context.showReaderDetails && (SETTINGS.frontlightBrightness != brightness ||
-                                     SETTINGS.frontlightWarmth != warmth || SETTINGS.frontlightOn != (lightOn ? 1 : 0));
+  const bool touchscreenChanged = initialTouchscreenDisabled != static_cast<bool>(SETTINGS.disableReaderTouchscreen);
+  const bool frontlightChanged = !context.showReaderDetails &&
+                                 (SETTINGS.frontlightBrightness != brightness || SETTINGS.frontlightWarmth != warmth ||
+                                  SETTINGS.frontlightOn != (Frontlight.isOn() ? 1 : 0));
   if (frontlightChanged || inversionChanged || touchscreenChanged) {
     if (!context.showReaderDetails) {
       SETTINGS.frontlightBrightness = brightness;
       SETTINGS.frontlightWarmth = warmth;
-      SETTINGS.frontlightOn = lightOn ? 1 : 0;
+      SETTINGS.frontlightOn = Frontlight.isOn() ? 1 : 0;
     }
     // The drawer can be opened over a dictionary or another reader child.
     // Find the owning reader so its per-book values stay out of the global file.
     activityManager.persistGlobalSettings();
   }
   mappedInput.setReaderTouchscreenOverride(false);
+  mappedInput.setTouchscreenRecoveryOverride(previousTouchscreenRecoveryOverride);
   Activity::onExit();
+}
+
+void FrontlightPanelActivity::onExternalFrontlightChange() {
+  brightness = Frontlight.brightness();
+  warmth = Frontlight.warmth();
+  observedLightOn = Frontlight.isOn();
+  requestUpdate();
 }
 
 void FrontlightPanelActivity::onBrightnessEvent(const fui::ActionEvent& event, void* user) {
@@ -121,10 +139,8 @@ void FrontlightPanelActivity::onBrightnessEvent(const fui::ActionEvent& event, v
   self->brightness = percentFromPermille(event.dragPermille);
   Frontlight.setBrightness(self->brightness);
   // Adjusting brightness while off is an obvious "I want light" intent.
-  if (!self->lightOn) {
-    self->lightOn = true;
-    Frontlight.setOn(true);
-  }
+  Frontlight.setOn(true);
+  self->observedLightOn = true;
 }
 
 void FrontlightPanelActivity::onWarmthEvent(const fui::ActionEvent& event, void* user) {
@@ -161,10 +177,8 @@ void FrontlightPanelActivity::adjustBrightness(const int delta) {
   if (next == brightness) return;
   brightness = static_cast<uint8_t>(next);
   Frontlight.setBrightness(brightness);
-  if (!lightOn) {
-    lightOn = true;
-    Frontlight.setOn(true);
-  }
+  Frontlight.setOn(true);
+  observedLightOn = true;
   requestUpdate();
 }
 
@@ -179,25 +193,30 @@ void FrontlightPanelActivity::adjustWarmth(const int delta) {
 }
 
 void FrontlightPanelActivity::toggleLight() {
-  lightOn = !lightOn;
-  Frontlight.setOn(lightOn);
+  Frontlight.setOn(!Frontlight.isOn());
+  observedLightOn = Frontlight.isOn();
   requestUpdate();
 }
 
 void FrontlightPanelActivity::toggleReaderTouchscreen() {
-  pendingTouchscreenDisabled = !pendingTouchscreenDisabled;
-  {
-    RenderLock lock;
-    BookActions::drawToast(renderer,
-                           pendingTouchscreenDisabled ? tr(STR_TOUCHSCREEN_DISABLED) : tr(STR_TOUCHSCREEN_ENABLED));
-  }
-  delay(1000);
+  SETTINGS.disableReaderTouchscreen = SETTINGS.disableReaderTouchscreen ? 0 : 1;
+  BookActions::showTouchscreenToast(renderer, activityManager.isReaderActivity(),
+                                    BookActions::TouchscreenToggleSource::FrontlightDrawer);
   requestUpdate();
 }
 
-void FrontlightPanelActivity::close() { finish(); }
+void FrontlightPanelActivity::close() {
+  FrontlightPanelResult result;
+  result.state = drawerState;
+  result.activeEpub = context.activeEpub;
+  result.ttfRenderingChanged = ttfRenderingChanged;
+  result.bookPath = context.bookPath;
+  setResult(ActivityResult(std::move(result)));
+  finish();
+}
 
 void FrontlightPanelActivity::openReadingStats() {
+  if (!context.showReadingStatsAction || !SETTINGS.shouldTrackReadingStats()) return;
   if (!context.readingStatsActivity && context.sourceActivity) {
     context.readingStatsActivity = context.sourceActivity->createFrontlightReadingStatsActivity();
   }
@@ -214,17 +233,20 @@ void FrontlightPanelActivity::openGlobalSettings() {
     if (startedGlobalEdit) activityManager.endGlobalSettingsEdit();
     return;
   }
-  startActivityForResult(std::move(settings), [this, startedGlobalEdit](const ActivityResult&) {
+  startActivityForResult(std::move(settings), [this, startedGlobalEdit](const ActivityResult& result) {
+    if (const auto* options = std::get_if<TtfRenderOptionsResult>(&result.data)) {
+      ttfRenderingChanged = ttfRenderingChanged || options->activeFamilyChanged;
+    }
     if (startedGlobalEdit) activityManager.endGlobalSettingsEdit();
     close();
   });
 }
 
 void FrontlightPanelActivity::openSyncDialog() {
-  static constexpr std::array<StrId, 3> OPTIONS = {StrId::STR_SYNC_PROGRESS, StrId::STR_NEARBY_POSITION_SYNC,
+  static constexpr std::array<StrId, 3> OPTIONS = {StrId::STR_SYNC_BOOK, StrId::STR_NEARBY_POSITION_SYNC,
                                                    StrId::STR_SEND_NEARBY_BOOK};
   drawerState.syncDialogOpen = true;
-  const bool canSyncBookProgress = context.activeEpub;
+  const bool canSyncBookProgress = FsHelpers::hasEpubExtension(context.bookPath);
   const bool canSendBook = !context.bookPath.empty();
   optionPopup.show(StrId::STR_SYNC_AND_TRANSFER, OPTIONS.data(), OPTIONS.size(), canSyncBookProgress ? 0 : 2,
                    [this](const int index) {
@@ -251,6 +273,7 @@ void FrontlightPanelActivity::closeSyncDialog() {
 
 void FrontlightPanelActivity::activateQuickAction(const int index) {
   if (index < 0 || index >= 5) return;
+  if (index == 0 && !context.showReadingStatsAction) return;
   drawerState.selectedAction = static_cast<int8_t>(index);
   switch (index) {
     case 0:
@@ -287,8 +310,8 @@ void FrontlightPanelActivity::loop() {
 
   // A power-button shortcut can change the light globally while this panel is
   // open. Keep the panel's state and eventual persistence in sync.
-  if (!context.showReaderDetails && lightOn != Frontlight.isOn()) {
-    lightOn = Frontlight.isOn();
+  if (!context.showReaderDetails && observedLightOn != Frontlight.isOn()) {
+    observedLightOn = Frontlight.isOn();
     requestUpdate();
   }
 
@@ -304,9 +327,8 @@ void FrontlightPanelActivity::loop() {
     return;
   }
 
-  fui::InputSnapshot snap{};
   if (uiReady) {
-    snap = touchSnapshotFrom(mappedInput);
+    const fui::InputSnapshot snap = touchSnapshotFrom(mappedInput);
     if (snap.touchPressed || snap.touchHeld || snap.touchReleased) {
       const auto event = app.route(snap);
       if (app.invalidated()) requestUpdate();
@@ -341,18 +363,17 @@ void FrontlightPanelActivity::loop() {
 }
 
 Rect FrontlightPanelActivity::homeButtonRect() const {
-  const auto& metrics = UITheme::getInstance().getMetrics();
-  return Rect{renderer.getScreenWidth() - HEADER_BUTTON_WIDTH, metrics.topPadding, HEADER_BUTTON_WIDTH,
-              TouchHeaderBackButton::height(metrics, mappedInput)};
+  const Rect header = TouchHeaderBackButton::headerRect(renderer, mappedInput);
+  return Rect{header.x + header.width - HEADER_BUTTON_WIDTH, header.y, HEADER_BUTTON_WIDTH, header.height};
 }
 
-int FrontlightPanelActivity::computePanelBottom() const {
+int FrontlightPanelActivity::computePanelBottom() {
   // Mirror buildPanelScreen's takeTop/spacer sequence so the frame, content
   // margin, and dismiss threshold land on the same edge.
-  const auto& metrics = UITheme::getInstance().getMetrics();
   const auto tokens = uiThemeTokens(uiTarget);
   const int16_t lh = uiTarget.lineHeight(tokens.bodyText.font);
-  int y = metrics.topPadding + TouchHeaderBackButton::height(metrics, mappedInput);
+  int y = TouchHeaderBackButton::contentTop(renderer, mappedInput);
+  showChapterLine = showsBookProgress() && !context.bookDetails.chapter.empty();
   if (context.showReaderDetails) {
     const int16_t titleLh = uiTarget.lineHeight(tokens.titleText.font);
     y += tokens.spaceLg * 2;
@@ -361,33 +382,68 @@ int FrontlightPanelActivity::computePanelBottom() const {
     if (!context.bookDetails.chapter.empty() || !context.bookDetails.author.empty()) {
       y += lh + tokens.spaceLg;
     }
-    y += lh;
+    y += lh * std::max(1, static_cast<int>(readerProgressLines.size()));
     y += tokens.spaceLg * 3 + ACTION_BAR_HEIGHT;
     const auto sheet = frontlightSheetProps();
     return y + DrawerHandle::bandHeight(sheet);
   }
-  y += tokens.spaceLg;                     // leading spacer
-  y += tokens.rowHeight + tokens.spaceSm;  // brightness label + frontlight toggle row
-  y += tokens.rowHeight + tokens.spaceLg;  // brightness slider
-  if (Frontlight.hasColorTemperature()) {
-    y += lh + tokens.spaceSm + tokens.rowHeight + tokens.spaceLg;  // warmth label + slider
-  }
-  y += tokens.spaceLg + ACTION_BAR_HEIGHT;  // trailing padding + actions
+  // The warmth row adds one row, its label line, and one gap of each size.
+  const int warmthRows = static_cast<int>(Frontlight.hasColorTemperature());
+  const int rowCount = 2 + warmthRows;
+  const int largeGapCount = 3 + warmthRows;
+  const int smallGapCount = 1 + warmthRows;
   const auto sheet = frontlightSheetProps();
-  return y + DrawerHandle::bandHeight(sheet);
+  const auto safe = uiTarget.deviceContext().safeArea;
+  const int maxBottom = renderer.getScreenHeight() - safe.bottom;
+  int summaryHeight = bookSummaryHeight();
+  const auto bottom = [&] {
+    return y + summaryHeight + rowCount * panelRowHeight + warmthRows * lh + largeGapCount * panelSpaceLg +
+           smallGapCount * panelSpaceSm + ACTION_BAR_HEIGHT + DrawerHandle::bandHeight(sheet);
+  };
+  const int minRowHeight = std::max<int>(tokens.minTouchSize, lh);
+  const auto fit = [&] {
+    panelRowHeight = tokens.rowHeight;
+    panelSpaceSm = tokens.spaceSm;
+    panelSpaceLg = tokens.spaceLg;
+    // Preserve Large text, the action bar, and the close handle. Spend less on
+    // blank spacing first, then on the two-line list padding these single-line
+    // controls inherited from the shared theme.
+    while (bottom() > maxBottom && panelSpaceLg > 2) --panelSpaceLg;
+    while (bottom() > maxBottom && panelSpaceSm > 2) --panelSpaceSm;
+    while (bottom() > maxBottom && panelRowHeight > minRowHeight) --panelRowHeight;
+  };
+  fit();
+  // The chapter line is the only optional content; give it up before the
+  // handle would be pushed off screen.
+  if (bottom() > maxBottom && showChapterLine) {
+    showChapterLine = false;
+    summaryHeight = bookSummaryHeight();
+    fit();
+  }
+  return std::min(bottom(), maxBottom);
 }
 
 void FrontlightPanelActivity::prepareReaderDetailsLayout() {
   readerTitleLines.clear();
+  readerProgressLines.clear();
   if (!context.showReaderDetails || context.bookDetails.title.empty()) return;
   const auto tokens = uiThemeTokens(uiTarget);
   const int16_t sideInset = static_cast<int16_t>(tokens.spaceLg * 2);
   const int width = std::max<int>(1, renderer.getScreenWidth() - sideInset * 2);
-  readerTitleLines =
-      renderer.wrappedText(UI_12_FONT_ID, context.bookDetails.title.c_str(), width, 2, EpdFontFamily::BOLD);
+  readerTitleLines = renderer.wrappedText(renderer.filenameFontId(uiScaleSpec().titleFontId),
+                                          context.bookDetails.title.c_str(), width, 2, EpdFontFamily::BOLD);
+  if (!context.bookDetails.timeLeft.empty()) {
+    char progress[192];
+    formatReaderBookProgress(progress, sizeof(progress), 0, 0, false, context.bookDetails.progressPercent,
+                             context.bookDetails.timeLeft);
+    const auto safe = uiTarget.deviceContext().safeArea;
+    const int progressWidth = std::max(1, width - safe.left - safe.right);
+    readerProgressLines = renderer.wrappedText(uiScaleSpec().bodyFontId, progress, progressWidth, 2);
+  }
 }
 
 void FrontlightPanelActivity::drawReaderDetails(fui::Screen<20>& screen) {
+  FilenameUiFontScope fonts(uiTarget, renderer);
   const auto& theme = screen.theme();
   const fui::Insets sideInset{0, static_cast<int16_t>(theme.spaceLg * 2), 0, static_cast<int16_t>(theme.spaceLg * 2)};
   screen.spacer(static_cast<int16_t>(theme.spaceLg * 2));
@@ -407,14 +463,20 @@ void FrontlightPanelActivity::drawReaderDetails(fui::Screen<20>& screen) {
   body.align = fui::TextAlign::Center;
   const int16_t bodyLh = screen.target().lineHeight(body.font);
   if (subtitle[0] != '\0') {
-    const std::string visible =
-        renderer.truncatedText(UI_10_FONT_ID, subtitle, screen.body().width - sideInset.left - sideInset.right);
+    const std::string visible = renderer.truncatedText(renderer.filenameFontId(uiScaleSpec().bodyFontId), subtitle,
+                                                       screen.body().width - sideInset.left - sideInset.right);
     screen.target().text(screen.takeTop(bodyLh, theme.spaceLg).inset(sideInset), visible.c_str(), body);
   }
 
-  char progress[48];
-  std::snprintf(progress, sizeof(progress), "%d%% %s", context.bookDetails.progressPercent, tr(STR_COMPLETE));
-  screen.target().text(screen.takeTop(bodyLh).inset(sideInset), progress, body);
+  if (readerProgressLines.empty()) {
+    char progress[48];
+    std::snprintf(progress, sizeof(progress), "%d%% %s", context.bookDetails.progressPercent, tr(STR_COMPLETE));
+    screen.target().text(screen.takeTop(bodyLh).inset(sideInset), progress, body);
+  } else {
+    for (const auto& line : readerProgressLines) {
+      screen.target().text(screen.takeTop(bodyLh).inset(sideInset), line.c_str(), body);
+    }
+  }
   screen.spacer(static_cast<int16_t>(theme.spaceLg * 3));
 }
 
@@ -423,29 +485,37 @@ void FrontlightPanelActivity::panelScreen(UiApp::ScreenType& screen, void* user)
 }
 
 void FrontlightPanelActivity::buildPanelScreen(UiApp::ScreenType& screen) {
-  const auto& metrics = UITheme::getInstance().getMetrics();
   const auto& theme = screen.theme();
   const fui::SheetProps sheet = frontlightSheetProps();
-  const fui::Rect sheetRect{0, 0, static_cast<int16_t>(renderer.getScreenWidth()), static_cast<int16_t>(panelBottom)};
+  const auto safe = screen.device().safeRect();
+  const fui::Rect sheetRect{safe.x, safe.y, safe.width,
+                            static_cast<int16_t>(std::max(0, std::min<int>(panelBottom, safe.bottom()) - safe.y))};
   fui::sheet(screen.frame(), sheetRect, sheet);
   // Body spans from below the header to the sheet's content edge. The grabber
   // owns the remaining band at the bottom of this top-anchored drawer.
   const fui::Rect sheetContent = fui::sheetContentRect(sheetRect, sheet);
   drawerHandleRect = DrawerHandle::registerTap(screen.frame(), sheetContent, sheet, ACTION_DISMISS);
   const int16_t bottomInset = static_cast<int16_t>(renderer.getScreenHeight() - sheetContent.bottom());
-  screen.setContentMargin(
-      fui::Insets{static_cast<int16_t>(metrics.topPadding + TouchHeaderBackButton::height(metrics, mappedInput)), 0,
-                  bottomInset, 0});
+  setUiContentMargin(
+      screen, renderer,
+      fui::Insets{static_cast<int16_t>(TouchHeaderBackButton::contentTop(renderer, mappedInput) + bookSummaryHeight()),
+                  0, bottomInset, 0});
 
   const fui::Rect actionBar = screen.takeBottom(ACTION_BAR_HEIGHT);
-  const int16_t slotWidth = static_cast<int16_t>(actionBar.width / 5);
+#ifdef SIMULATOR
+  simulatorActionBarTop = actionBar.y;
+#endif
+  const bool showStats = context.showReadingStatsAction;
+  const int16_t slotCount = showStats ? 5 : 4;
+  const int16_t slotWidth = static_cast<int16_t>(actionBar.width / slotCount);
   const std::array<fui::BitmapRef, 5> icons = {
       fui::bitmapFromIcon(icon_reading_stats_24), fui::bitmapFromIcon(icon_transfer_24),
       fui::bitmapFromIcon(icon_tabler_moon_filled_24), fui::bitmapFromIcon(icon_sliders_horizontal_24),
-      fui::bitmapFromIcon(pendingTouchscreenDisabled ? icon_device_tablet_off_24 : icon_device_tablet_24)};
-  for (int16_t i = 0; i < 5; ++i) {
-    const int16_t x = static_cast<int16_t>(actionBar.x + i * slotWidth);
-    const int16_t width = i == 4 ? static_cast<int16_t>(actionBar.right() - x) : slotWidth;
+      fui::bitmapFromIcon(SETTINGS.disableReaderTouchscreen ? icon_device_tablet_off_24 : icon_device_tablet_24)};
+  for (int16_t slotIndex = 0; slotIndex < slotCount; ++slotIndex) {
+    const int16_t i = showStats ? slotIndex : slotIndex + 1;
+    const int16_t x = static_cast<int16_t>(actionBar.x + slotIndex * slotWidth);
+    const int16_t width = slotIndex == slotCount - 1 ? static_cast<int16_t>(actionBar.right() - x) : slotWidth;
     const fui::Rect slot{x, actionBar.y, width, actionBar.height};
     screen.frame().hit(slot, ACTION_QUICK, i);
     screen.target().bitmap(slot, icons[static_cast<size_t>(i)], fui::BitmapMode::Center);
@@ -458,19 +528,19 @@ void FrontlightPanelActivity::buildPanelScreen(UiApp::ScreenType& screen) {
   }
 
   const int16_t lh = screen.target().lineHeight(theme.bodyText.font);
-  const int16_t rowH = theme.rowHeight;
+  const int16_t rowH = panelRowHeight;
   const fui::Insets sideInset{0, static_cast<int16_t>(theme.spaceLg * 2), 0, static_cast<int16_t>(theme.spaceLg * 2)};
   char line[48];
 
-  screen.spacer(theme.spaceLg);
+  screen.spacer(panelSpaceLg);
 
   // Header row: "Brightness NN%" on the left, a tappable bulb icon on the right
   // that toggles the light — `lightbulb` when on, `lightbulb-off` when off (the
   // icon itself is the state indicator). Sharing a row with the label frees the
   // whole bottom toggle row, shrinking the panel.
-  const fui::Rect headerRow = screen.takeTop(rowH, theme.spaceSm).inset(sideInset);
+  const fui::Rect headerRow = screen.takeTop(rowH, panelSpaceSm).inset(sideInset);
   snprintf(line, sizeof(line), "%s  %u%%", tr(STR_BRIGHTNESS), static_cast<unsigned>(brightness));
-  const fui::BitmapRef lightIcon = fui::bitmapFromIcon(lightOn ? icon_lightbulb_28 : icon_lightbulb_off_28);
+  const fui::BitmapRef lightIcon = fui::bitmapFromIcon(Frontlight.isOn() ? icon_lightbulb_28 : icon_lightbulb_off_28);
   const int16_t iconW = static_cast<int16_t>(lightIcon.width);
   const int16_t iconH = static_cast<int16_t>(lightIcon.height);
   const fui::Rect iconRect{static_cast<int16_t>(headerRow.x + headerRow.width - iconW),
@@ -482,32 +552,33 @@ void FrontlightPanelActivity::buildPanelScreen(UiApp::ScreenType& screen) {
   // target fill the otherwise blank right edge and the adjacent row gaps.
   // This makes the control more forgiving without reaching the brightness
   // slider below.
-  const int16_t hitW = static_cast<int16_t>(iconW + theme.spaceLg * 4);
+  const int16_t hitW = static_cast<int16_t>(iconW + panelSpaceLg * 4);
   const fui::Rect hitRect{static_cast<int16_t>(headerRow.right() - hitW),
-                          static_cast<int16_t>(headerRow.y - theme.spaceSm),
-                          static_cast<int16_t>(hitW + sideInset.right), static_cast<int16_t>(rowH + theme.spaceSm * 2)};
+                          static_cast<int16_t>(headerRow.y - panelSpaceSm),
+                          static_cast<int16_t>(hitW + sideInset.right), static_cast<int16_t>(rowH + panelSpaceSm * 2)};
   screen.frame().hit(hitRect, ACTION_TOGGLE);
   screen.target().bitmap(iconRect, lightIcon, fui::BitmapMode::Center);
 
-  addStepSlider(screen, screen.takeTop(theme.rowHeight, theme.spaceLg).inset(sideInset), brightness, ACTION_BRIGHTNESS,
+  addStepSlider(screen, screen.takeTop(rowH, panelSpaceLg).inset(sideInset), brightness, ACTION_BRIGHTNESS,
                 ACTION_BRIGHTNESS_STEP);
 
   if (Frontlight.hasColorTemperature()) {
     snprintf(line, sizeof(line), "%s  %u%%", tr(STR_WARMTH), static_cast<unsigned>(warmth));
-    screen.target().text(screen.takeTop(lh, theme.spaceSm).inset(sideInset), line, theme.bodyText);
-    addStepSlider(screen, screen.takeTop(theme.rowHeight, theme.spaceLg).inset(sideInset), warmth, ACTION_WARMTH,
+    screen.target().text(screen.takeTop(lh, panelSpaceSm).inset(sideInset), line, theme.bodyText);
+    addStepSlider(screen, screen.takeTop(rowH, panelSpaceLg).inset(sideInset), warmth, ACTION_WARMTH,
                   ACTION_WARMTH_STEP);
   }
 
-  screen.spacer(theme.spaceLg);
+  screen.spacer(panelSpaceLg);
+#ifdef SIMULATOR
+  simulatorContentBottom = screen.contentRect().y;
+#endif
 }
 
 void FrontlightPanelActivity::drawHeader() {
-  const auto& metrics = UITheme::getInstance().getMetrics();
-  const int headerHeight = TouchHeaderBackButton::height(metrics, mappedInput);
-  const Rect header{0, metrics.topPadding, renderer.getScreenWidth(), headerHeight};
+  const Rect header = TouchHeaderBackButton::headerRect(renderer, mappedInput);
 
-  char date[16] = {};
+  char date[32] = {};
   const char* title = context.showReaderDetails ? "" : tr(STR_FRONTLIGHT);
   int titleFontId = UI_12_FONT_ID;
   if (context.showReaderDetails) {
@@ -515,7 +586,7 @@ void FrontlightPanelActivity::drawHeader() {
     titleFontId = UI_10_FONT_ID;
   } else if (context.activeReaderBook && !context.bookTitle.empty()) {
     title = context.bookTitle.c_str();
-    titleFontId = UI_10_FONT_ID;
+    titleFontId = renderer.filenameFontId(UI_10_FONT_ID);
   } else if (formatHeaderDateText(date, sizeof(date))) {
     title = date;
     titleFontId = UI_10_FONT_ID;
@@ -538,8 +609,8 @@ void FrontlightPanelActivity::drawHeader() {
     const int titleX = header.x + tokens.headerSidePadding;
     const int titleRight = homeButton.x - tokens.spaceSm;
     const int titleWidth = std::max(0, titleRight - titleX);
-    const std::string visibleTitle = renderer.truncatedText(titleFontId, title, titleWidth, EpdFontFamily::REGULAR);
-    renderer.drawText(titleFontId, titleX, titleY, visibleTitle.c_str(), true);
+    const std::string visibleTitle = renderer.truncatedText(titleFontId, title, titleWidth, EpdFontFamily::BOLD);
+    renderer.drawText(titleFontId, titleX, titleY, visibleTitle.c_str(), true, EpdFontFamily::BOLD);
   } else {
     UITheme::drawCenteredText(renderer, header, titleFontId, titleY, title, true);
   }
@@ -551,6 +622,36 @@ void FrontlightPanelActivity::drawHeader() {
                               HEADER_ICON_SIZE, HEADER_ICON_SIZE},
                     fui::bitmapFromIcon(icon_home_24), fui::BitmapMode::Center);
   }
+}
+
+bool FrontlightPanelActivity::showsBookProgress() const {
+  return context.activeReaderBook && !context.showReaderDetails && !context.bookDetails.title.empty();
+}
+
+const char* FrontlightPanelActivity::bookSummaryChapter() const {
+  return showChapterLine ? context.bookDetails.chapter.c_str() : nullptr;
+}
+
+int FrontlightPanelActivity::bookSummaryHeight() const {
+  if (!showsBookProgress()) return 0;
+  char progress[96];
+  formatReaderBookProgress(progress, sizeof(progress), context.bookDetails.chapterPage,
+                           context.bookDetails.chapterPageCount, context.bookDetails.chapterPageCountEstimated,
+                           context.bookDetails.progressPercent);
+  const auto safe = UITheme::getInstance().getScreenSafeArea(renderer, true, false);
+  return ReaderBookSummary::height(renderer, bookSummaryChapter(), progress, context.bookDetails.timeLeft, safe.width);
+}
+
+void FrontlightPanelActivity::drawBookProgress() {
+  if (!showsBookProgress()) return;
+  const int y = TouchHeaderBackButton::contentTop(renderer, mappedInput);
+  char progress[96];
+  formatReaderBookProgress(progress, sizeof(progress), context.bookDetails.chapterPage,
+                           context.bookDetails.chapterPageCount, context.bookDetails.chapterPageCountEstimated,
+                           context.bookDetails.progressPercent);
+  const auto safe = UITheme::getInstance().getScreenSafeArea(renderer, true, false);
+  ReaderBookSummary::draw(renderer, Rect{safe.x, y, safe.width, 0}, bookSummaryChapter(), progress,
+                          context.bookDetails.timeLeft);
 }
 
 void FrontlightPanelActivity::addStepSlider(UiApp::ScreenType& screen, const fui::Rect& row, const uint8_t value,
@@ -580,16 +681,29 @@ void FrontlightPanelActivity::addStepSlider(UiApp::ScreenType& screen, const fui
 
 void FrontlightPanelActivity::render(RenderLock&&) {
   // Overlay drop-down: keep the framebuffer content (the reader/menu we opened
-  // over) intact below the panel; only the top third is repainted. No full
+  // over) intact below the panel; only the fitted panel is repainted. No full
   // clearScreen — same as the theme popups draw over the current frame.
   panelBottom = computePanelBottom();
   uiReady = false;
-  app.render();
+  renderUiApp(app, uiTarget);
   uiReady = true;
   drawHeader();
+  drawBookProgress();
 
   // The dialog is the topmost layer.
   if (optionPopup.isActive()) optionPopup.render(renderer);
 
   renderer.displayBuffer();
 }
+
+#ifdef SIMULATOR
+freeink::ui::Rect FrontlightPanelActivity::simulatorQuickActionRect(const int index) const {
+  freeink::ui::Interaction hit;
+  for (int y = simulatorActionBarTop; y < renderer.getScreenHeight(); y += 4) {
+    for (int x = 0; x < renderer.getScreenWidth(); x += 4) {
+      if (app.hitPublished(x, y, ACTION_QUICK, hit) && hit.value == index) return hit.rect;
+    }
+  }
+  return {};
+}
+#endif

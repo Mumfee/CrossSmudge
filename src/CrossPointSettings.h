@@ -1,6 +1,7 @@
 #pragma once
 #include <ArduinoJson.h>
 #include <Epub/ReaderRenderSpec.h>
+#include <Epub/WordSpacing.h>
 #include <HalStorage.h>
 #include <PersistableStore.h>
 
@@ -10,6 +11,9 @@
 #include <mutex>
 
 #include "ReaderFontSizeStep.h"
+#include "TiltSensitivity.h"
+#include "util/DarkModeSchedule.h"
+#include "util/ReaderStatusBarConfig.h"
 
 class CrossPointSettings : public PersistableStore<CrossPointSettings> {
  private:
@@ -36,6 +40,7 @@ class CrossPointSettings : public PersistableStore<CrossPointSettings> {
     QUICK_RESUME = 9,
     MINIMAL_STATS_SLEEP = 10,
     DASHBOARD_SLEEP = 11,
+    COVER_OVERLAY = 12,
     SLEEP_SCREEN_MODE_COUNT
   };
   enum SLEEP_SCREEN_COVER_MODE { FIT = 0, CROP = 1, SLEEP_SCREEN_COVER_MODE_COUNT };
@@ -85,6 +90,7 @@ class CrossPointSettings : public PersistableStore<CrossPointSettings> {
     XTC_STATUS_BAR_HIDE = 0,
     XTC_STATUS_BAR_BOTTOM = 1,
     XTC_STATUS_BAR_TOP = 2,
+    XTC_STATUS_BAR_BOTH = 3,
     XTC_STATUS_BAR_MODE_COUNT
   };
   enum HIDE_CLOCK_MODE { HIDE_CLOCK_NEVER = 0, HIDE_CLOCK_IN_READER = 1, HIDE_CLOCK_ALWAYS = 2, HIDE_CLOCK_MODE_COUNT };
@@ -119,6 +125,8 @@ class CrossPointSettings : public PersistableStore<CrossPointSettings> {
   // Front button layout options (legacy)
   // Default: Back, Confirm, Left, Right
   // Swapped: Left, Right, Back, Confirm
+  enum MENU_NAVIGATION : uint8_t { MENU_NAV_DIRECTIONAL = 0, MENU_NAV_CLASSIC = 1 };
+
   enum FRONT_BUTTON_LAYOUT {
     BACK_CONFIRM_LEFT_RIGHT = 0,
     LEFT_RIGHT_BACK_CONFIRM = 1,
@@ -163,6 +171,10 @@ class CrossPointSettings : public PersistableStore<CrossPointSettings> {
     TWO_FINGER_SWIPE_PREVIOUS_CHAPTER,
     TWO_FINGER_SWIPE_INCREASE_FONT_SIZE,
     TWO_FINGER_SWIPE_DECREASE_FONT_SIZE,
+    TWO_FINGER_SWIPE_BACK_HOME,
+    TWO_FINGER_SWIPE_HOME_READER,
+    TWO_FINGER_SWIPE_SELECT_CHAPTER,
+    TWO_FINGER_SWIPE_TOGGLE_PAGE_TURN_GESTURES,
     TWO_FINGER_SWIPE_ACTION_COUNT,
   };
 
@@ -173,6 +185,18 @@ class CrossPointSettings : public PersistableStore<CrossPointSettings> {
     SIDE_LONG_OFF = 2,
     SIDE_LONG_ORIENTATION_CHANGE = 3,
     SIDE_LONG_PRESS_COUNT
+  };
+
+  // Side-button actions share shortcut IDs with Power. These extra IDs are
+  // reader-only actions; keep their persisted values separate and stable.
+  enum SIDE_BUTTON_ACTION : uint8_t {
+    SIDE_PREVIOUS_CHAPTER = 64,
+    SIDE_NEXT_CHAPTER,
+    SIDE_INCREASE_FONT,
+    SIDE_DECREASE_FONT,
+    SIDE_ROTATE_COUNTERCLOCKWISE,
+    SIDE_ROTATE_CLOCKWISE,
+    SIDE_ROTATE_FLIP,
   };
 
   // Font family options (built-in fonts only; SD card fonts use sdFontFamilyName)
@@ -264,6 +288,15 @@ class CrossPointSettings : public PersistableStore<CrossPointSettings> {
     // raw values or they can silently change an existing binding's behavior.
     PREVIOUS_PAGE = 31,
     NEARBY_POSITION_SYNC = 32,
+    LIBRARY = 33,
+    // Power-only choices. Keep SLEEP=1 as the existing Sleep/Wake setting.
+    SLEEP_ONLY = 34,
+    WAKE_ONLY = 35,
+    HOME_READER = 36,
+    BACK_HOME = 37,
+    SELECT_CHAPTER = 38,
+    ROTATE_FLIP = 39,
+    TOGGLE_PAGE_TURN_GESTURES = 40,
     SHORT_PWRBTN_COUNT
   };
 
@@ -302,6 +335,12 @@ class CrossPointSettings : public PersistableStore<CrossPointSettings> {
     CHORD_TOGGLE_TOUCHSCREEN = 28,
     CHORD_PREVIOUS_PAGE = 29,
     CHORD_NEARBY_POSITION_SYNC = 30,
+    CHORD_LIBRARY = 31,
+    CHORD_HOME_READER = 32,
+    CHORD_BACK_HOME = 33,
+    CHORD_SELECT_CHAPTER = 34,
+    CHORD_ROTATE_FLIP = 35,
+    CHORD_TOGGLE_PAGE_TURN_GESTURES = 36,
     POWER_CHORD_ACTION_COUNT
   };
 
@@ -316,7 +355,7 @@ class CrossPointSettings : public PersistableStore<CrossPointSettings> {
 
   static constexpr uint8_t QUICK_ACTION_SLOT_ACTION_COUNT = 23;
 
-  // Hide battery percentage
+  // Legacy Hide Battery % values (migration only)
   enum HIDE_BATTERY_PERCENTAGE { HIDE_NEVER = 0, HIDE_READER = 1, HIDE_ALWAYS = 2, HIDE_BATTERY_PERCENTAGE_COUNT };
 
   // Page turn button long press behavior
@@ -325,6 +364,7 @@ class CrossPointSettings : public PersistableStore<CrossPointSettings> {
     CHAPTER_SKIP = 1,
     ORIENTATION_CHANGE = 2,
     FONT_SIZE_CHANGE = 3,
+    ORIENTATION_FLIP = 4,
     LONG_PRESS_BUTTON_BEHAVIOR_COUNT
   };
 
@@ -337,13 +377,13 @@ class CrossPointSettings : public PersistableStore<CrossPointSettings> {
     LYRA_CAROUSEL = 4,
     MINIMAL = 5,
     DASHBOARD = 6,
-    UI_THEME_COUNT = 7
+    COVER_GRID = 7,
+    UI_THEME_COUNT = 8
   };
   enum RECENT_BOOKS_VIEW { RECENT_BOOKS_LIST = 0, RECENT_BOOKS_GRID = 1, RECENT_BOOKS_VIEW_COUNT };
 
   // Image rendering in EPUB reader
   enum IMAGE_RENDERING { IMAGES_DISPLAY = 0, IMAGES_PLACEHOLDER = 1, IMAGES_SUPPRESS = 2, IMAGE_RENDERING_COUNT };
-  enum TOUCH_READER_CONTROLS { TOUCH_READER_OFF = 0, TOUCH_READER_ON = 1, TOUCH_READER_CONTROLS_COUNT };
   enum PAGE_TURN_GESTURE {
     TAP_AND_SWIPE = 0,
     TAP_ONLY = 1,
@@ -354,6 +394,7 @@ class CrossPointSettings : public PersistableStore<CrossPointSettings> {
   };
 
   enum INDEXING_METHOD { INDEXING_INCREMENTAL = 0, INDEXING_FULL_SECTION = 1, INDEXING_METHOD_COUNT };
+  static uint8_t defaultIndexingMethod();
 
   enum TILT_PAGE_TURN { TILT_OFF = 0, TILT_ON = 1, TILT_PAGE_TURN_COUNT };
   enum TILT_PAGE_TURN_DIRECTION {
@@ -391,6 +432,12 @@ class CrossPointSettings : public PersistableStore<CrossPointSettings> {
     // Appended: values are persisted in settings.bin.
     LONG_MENU_QUICK_ACTIONS = 22,
     LONG_MENU_QUICK_LOCK = 23,
+    LONG_MENU_LIBRARY = 24,
+    LONG_MENU_HOME_READER = 25,
+    LONG_MENU_BACK_HOME = 26,
+    LONG_MENU_SELECT_CHAPTER = 27,
+    LONG_MENU_ROTATE_FLIP = 28,
+    LONG_MENU_TOGGLE_PAGE_TURN_GESTURES = 29,
     LONG_PRESS_MENU_ACTION_COUNT
   };
 
@@ -417,6 +464,12 @@ class CrossPointSettings : public PersistableStore<CrossPointSettings> {
   // Night mode: inverted output polarity, applied to every activity per render
   // by ActivityManager. Quick Resume preserves it; other sleep screens remain normal.
   uint8_t screenInverted = 0;
+  uint8_t darkModeScheduleEnabled = 0;
+  uint8_t darkModeOnSlot = DarkModeSchedule::kDefaultOn;
+  uint8_t darkModeOffSlot = DarkModeSchedule::kDefaultOff;
+  // Saved with screenInverted so an interrupted write cannot advance them independently.
+  uint64_t darkModeAppliedBoundary = 0;
+  bool slideSwitchControlsDarkMode() const;
   // Sleep screen cover mode settings
   uint8_t sleepScreenCoverMode = FIT;
   // Sleep screen cover filter
@@ -433,6 +486,22 @@ class CrossPointSettings : public PersistableStore<CrossPointSettings> {
   uint8_t statusBarTimeLeft = TIME_LEFT_HIDE;
   uint8_t statusBarBattery = 1;
   uint8_t xtcStatusBarMode = XTC_STATUS_BAR_HIDE;
+  uint8_t displayStatusBarTextSize = 0;  // Global header status strip, independent of reader text.
+  uint8_t statusBarTextSize = 0;         // Small (Inter 8), Medium (Inter 10), Large (Inter 12).
+  ReaderStatusBarConfig topReaderStatusBar{};
+  ReaderStatusBarConfig bottomReaderStatusBar = [] {
+    ReaderStatusBarConfig config;
+    config.slots = {ReaderStatusBarItem::Battery,
+                    ReaderStatusBarItem::Empty,
+                    ReaderStatusBarItem::Empty,
+                    ReaderStatusBarItem::TitleChapter,
+                    ReaderStatusBarItem::ChapterPageCount,
+                    ReaderStatusBarItem::BookProgressPercentage,
+                    ReaderStatusBarItem::Empty};
+    return config;
+  }();
+  uint8_t legacyXtcTopUsesBottom = 0;
+  DisplayStatusBarConfig displayStatusBar;
   // Clock visibility mode (requires an RTC-backed clock).
   uint8_t hideClock = HIDE_CLOCK_ALWAYS;
   // Clock UTC offset in quarter-hour steps, biased by 48 so it fits in uint8_t.
@@ -452,18 +521,25 @@ class CrossPointSettings : public PersistableStore<CrossPointSettings> {
   // time-only syncs do not unlock date display with stale RTC date registers.
   uint8_t clockDateHasBeenSynced = 0;
   // Text rendering settings
-  uint8_t extraParagraphSpacing = 1;
+  uint8_t extraParagraphSpacing = 0;
   uint8_t forceParagraphIndents = 0;
   uint8_t textAntiAliasing = 1;
+  uint8_t twoToneTextAA = 0;
+  uint8_t textDarkness = 0;
+  uint8_t ruledLines = 0;
   // Touch screen reader zones/gestures on boards with a touch controller.
-  uint8_t touchReaderControls = TOUCH_READER_ON;
-  // Page-turn gestures remain independently configurable while touch reader controls stay enabled.
+  // Shortcut-only pause; keep the saved tap/swipe choices unchanged.
+  uint8_t disablePageTurnGestures = 0;
   uint8_t pageTurnGesture = TAP_AND_SWIPE;
   uint8_t previousPageGesture = TAP_AND_SWIPE;
   uint8_t customBootscreenEnabled = 1;
   uint8_t tapToHideStatusBar = 1;
   // Disables all touchscreen input while a reader is active. Reader menus temporarily override this.
   uint8_t disableReaderTouchscreen = 0;
+  enum WordHoldAction : uint8_t { WORD_HOLD_LOOKUP, WORD_HOLD_CLIP, WORD_HOLD_ASK };
+  // Only used by the per-book setting.
+  static constexpr uint8_t WORD_HOLD_USE_GLOBAL = 3;
+  uint8_t wordHoldAction = WORD_HOLD_LOOKUP;
   // Available only on multi-touch hardware; defaults on for pinch font resizing.
   uint8_t pinchFontResizeEnabled = 1;
   // Two-finger twist rotates the reader screen. Multi-touch hardware only.
@@ -473,6 +549,11 @@ class CrossPointSettings : public PersistableStore<CrossPointSettings> {
   uint8_t twoFingerSwipeDown = TWO_FINGER_SWIPE_NOT_SET;
   uint8_t twoFingerSwipeLeft = TWO_FINGER_SWIPE_NOT_SET;
   uint8_t twoFingerSwipeRight = TWO_FINGER_SWIPE_NOT_SET;
+  // One-finger slides along the screen edges. These can share action choices.
+  uint8_t leftEdgeUp = TWO_FINGER_SWIPE_NOT_SET;
+  uint8_t leftEdgeDown = TWO_FINGER_SWIPE_NOT_SET;
+  uint8_t rightEdgeUp = TWO_FINGER_SWIPE_NOT_SET;
+  uint8_t rightEdgeDown = TWO_FINGER_SWIPE_NOT_SET;
   // Short power button action behaviour
   uint8_t shortPwrBtn = IGNORE;
   // Long power button action behaviour
@@ -494,13 +575,18 @@ class CrossPointSettings : public PersistableStore<CrossPointSettings> {
   // EPUB reading orientation settings
   // 0 = portrait (default), 1 = landscape clockwise, 2 = inverted, 3 = landscape counter-clockwise
   uint8_t orientation = PORTRAIT;
-  // Button layouts (front layout retained for migration only)
+  // Legacy layouts are retained for migration only.
   uint8_t frontButtonLayout = BACK_CONFIRM_LEFT_RIGHT;
   uint8_t sideButtonLayout = PREV_NEXT;
   uint8_t frontButtonOrientationAware = FRONT_ORIENTATION_AWARE_OFF;
+  uint8_t menuNavigation = MENU_NAV_DIRECTIONAL;
   uint8_t sideButtonOrientationAware = 0;
-  // Action performed when side buttons are long-pressed in reader
+  // Legacy shared side-button long action, retained for migration only.
   uint8_t sideButtonLongPress = SIDE_LONG_CHAPTER_SKIP;
+  uint8_t sideButtonUpShort = PREVIOUS_PAGE;
+  uint8_t sideButtonUpLong = SIDE_PREVIOUS_CHAPTER;
+  uint8_t sideButtonDownShort = PAGE_TURN;
+  uint8_t sideButtonDownLong = SIDE_NEXT_CHAPTER;
   // Front button remap (logical -> hardware)
   // Used by MappedInputManager to translate logical buttons into physical front buttons.
   uint8_t frontButtonBack = FRONT_HW_BACK;
@@ -527,9 +613,12 @@ class CrossPointSettings : public PersistableStore<CrossPointSettings> {
   uint8_t lineSpacing = NORMAL;  // migration only; new saves use lineHeightPercent
   uint8_t lineHeightPercent = 100;
   uint8_t wordSpacing = 0;
-  uint8_t paragraphAlignment = JUSTIFIED;
+  uint8_t characterSpacing = 5;  // 0..10 represents -5..+5; each step is half a pixel.
+  uint8_t paragraphAlignment = BOOK_STYLE;
   // Auto-sleep timeout setting (default 10 minutes). Legacy sleepTimeout enum values are migration-only.
   uint8_t sleepTimeoutMinutes = 10;
+  // Quarter-dBm ceiling; 0 preserves the driver's default transmit power.
+  uint8_t wifiTransmitPower = 0;
   // E-ink refresh frequency (default 15 pages)
   uint8_t refreshFrequency = REFRESH_15;
   uint8_t hyphenationEnabled = 0;
@@ -547,24 +636,31 @@ class CrossPointSettings : public PersistableStore<CrossPointSettings> {
   char opdsDownloadFolder[64] = "";
   // Nearby file receive destination (empty = SD root).
   char nearbyReceiveFolder[64] = "";
-  // Hide battery percentage
+  // Legacy Hide Battery % choice, read only to migrate into per-bar battery styles.
   uint8_t hideBatteryPercentage = HIDE_NEVER;
   // Long-press page turn button behavior
-  uint8_t longPressButtonBehavior = OFF;
+  uint8_t longPressButtonBehavior = OFF;  // Legacy binary migration only.
+  uint8_t frontButtonLeftLong = IGNORE;
+  uint8_t frontButtonRightLong = IGNORE;
   // UI Theme
   uint8_t uiTheme = LYRA;
-  // Recent Books screen layout
+  uint8_t swapLibraryFileBrowser = 0;
+  bool supportsLibraryFileBrowserSwap() const { return uiTheme == MINIMAL || uiTheme == DASHBOARD; }
+  bool isLibraryFileBrowserSwapped() const { return supportsLibraryFileBrowserSwap() && swapLibraryFileBrowser; }
+  // Recently Opened layout in Library; keep the original raw values for older settings.
   uint8_t recentBooksView = RECENT_BOOKS_LIST;
   // UI scale (list fonts + row heights); touch boards default one step larger
   uint8_t uiScale = defaultUiScale();
   // Sunlight fading compensation
   uint8_t fadingFix = 0;
+  static bool fadingFixSupported();
   // Quick-return from footnotes when a footnote shortcut is active.
   uint8_t pwrBtnFootnoteBack = 1;
   // Use book's embedded CSS styles for EPUB rendering (1 = enabled, 0 = disabled)
   uint8_t embeddedStyle = 1;
+  uint8_t publisherFonts = 1;
   // EPUB section indexing policy. The current chapter keeps its active build.
-  uint8_t indexingMethod = INDEXING_FULL_SECTION;
+  uint8_t indexingMethod = defaultIndexingMethod();
   // Focus Reading - emphasizes the first part of words with bold
   uint8_t focusReadingEnabled = 0;
   // Guide Dots - places a middle dot between words to guide the eye
@@ -577,8 +673,23 @@ class CrossPointSettings : public PersistableStore<CrossPointSettings> {
   char dictionarySdFontFamilyName[64] = "";
   // Zero follows the active reader size.
   uint8_t dictionaryFontPointSize = 0;
+  uint8_t batteryLogging = 0;
+  uint8_t pluginsEnabled = 0;
+  uint8_t pluginHubPromptHidden = 0;
   // Show hidden files/directories (starting with '.') in the file browser (0 = hidden, 1 = show)
   uint8_t showHiddenFiles = 0;
+  // Prefer embedded EPUB titles/authors in Library; disable for filename-only scans.
+  uint8_t libraryUseMetadata = 1;
+  uint8_t librarySortMethod = 4;
+  uint8_t librarySortDescending = 1;
+  uint8_t libraryListExpanded = 1;
+  uint8_t libraryShowSeries = 1;
+  uint8_t libraryShowGenre = 1;
+  uint8_t libraryShowEpub = 1;
+  uint8_t libraryShowXtc = 1;
+  uint8_t libraryShowTxt = 1;
+  uint8_t libraryShowMarkdown = 1;
+  uint8_t libraryHideFinishedBooks = 0;
   // Hide file extensions in the file browser right-side value column (0 = show, 1 = hide)
   uint8_t hideFileExtension = 0;
   // File browser display row style (0 = one-line theme list, 1 = two-line compact display)
@@ -593,6 +704,7 @@ class CrossPointSettings : public PersistableStore<CrossPointSettings> {
   uint8_t readingIdleTimeThresholdUnits = 30;
   // Image rendering mode in EPUB reader
   uint8_t imageRendering = IMAGES_DISPLAY;
+  uint8_t imageGrayscale = 1;
   // Long-press Confirm (menu button) quick action in reader (0 = off)
   uint8_t longPressMenuAction = LONG_MENU_OFF;
   // Long-press Back quick action in reader (defaults to the historical file browser shortcut)
@@ -604,6 +716,8 @@ class CrossPointSettings : public PersistableStore<CrossPointSettings> {
   // Tilt-based page turning on devices with a supported IMU (X3 and Sticky).
   uint8_t tiltPageTurn = TILT_OFF;
   uint8_t tiltPageTurnDirection = TILT_LEFT_RIGHT;
+  uint8_t tiltNextPageOnly = 0;
+  uint8_t tiltSensitivity = TiltSensitivity::NORMAL;
   // Frontlight quick-panel state (boards with FREEINK_CAP_FRONTLIGHT, e.g. X4
   // Pro). Applied at boot, edited only from the frontlight panel; persisted as
   // category-less entries so they stay out of the Settings screen. Writes are
@@ -611,6 +725,10 @@ class CrossPointSettings : public PersistableStore<CrossPointSettings> {
   uint8_t frontlightBrightness = 60;
   uint8_t frontlightWarmth = 50;  // 0 = cool .. 100 = warm
   uint8_t frontlightOn = 0;
+#if FREEINK_DEVICE_PICCO
+  enum class SlideSwitchAction : uint8_t { Light, NightMode, TouchControls, TiltPageTurn };
+  uint8_t slideSwitchAction = static_cast<uint8_t>(SlideSwitchAction::Light);
+#endif
   // When enabled, restore a previously-on light after sleep. A previous off
   // state falls through to a complete schedule.
   uint8_t frontlightRestoreOnWake = 1;
@@ -621,7 +739,9 @@ class CrossPointSettings : public PersistableStore<CrossPointSettings> {
   uint16_t frontlightScheduleStart = 0xFFFF;
   uint16_t frontlightScheduleEnd = 0xFFFF;
   // Language setting (Language enum index, default 0 = EN)
-  uint8_t language = 0;
+  char filenameFallbackFont[64] = "";  // Folder name under /.crossink/languages/fonts; empty disables fallback.
+  char languageCode[32] = "EN";        // Preferred identity survives temporary English fallback.
+  uint64_t languageCacheGeneration = 0;
   // Enabled keyboard layouts. Zero derives a default from the UI language;
   // non-zero bits follow KeyboardLayoutSet::ALL table order.
   uint16_t keyboardLayouts = 0;
@@ -629,16 +749,14 @@ class CrossPointSettings : public PersistableStore<CrossPointSettings> {
   char deviceName[21] = "";
   // Quick Resume: keep current content visible with moon icon instead of showing a static sleep screen.
   uint8_t quickResumeSleepScreen = QUICK_RESUME_NEVER;
-#ifdef CROSSSMUDGE_ENABLE_READING_STATS_TOGGLE
-  // Debug/test builds can disable stat writes so navigation tests do not affect personal reading stats.
+  // Master switch for automatic reading statistics; Time Left pace remains independent.
   uint8_t trackReadingStats = 1;
-#endif
 
   ~CrossPointSettings() = default;
 
-  static constexpr uint16_t POWER_BUTTON_WAKE_SHORT_MS = 10;
-  static constexpr uint16_t POWER_BUTTON_WAKE_LONG_MS = 200;
   static constexpr uint16_t POWER_BUTTON_LONG_PRESS_MS = 400;
+  static constexpr uint16_t POWER_BUTTON_WAKE_SHORT_MS = 10;
+  static constexpr uint16_t POWER_BUTTON_WAKE_LONG_MS = POWER_BUTTON_LONG_PRESS_MS;
   static constexpr uint8_t MIN_SLEEP_TIMEOUT_MINUTES = 1;
   static constexpr uint8_t SLEEP_TIMEOUT_NEVER_MINUTES = 31;
   static constexpr uint8_t MAX_SLEEP_TIMEOUT_MINUTES = SLEEP_TIMEOUT_NEVER_MINUTES;
@@ -651,7 +769,13 @@ class CrossPointSettings : public PersistableStore<CrossPointSettings> {
   static constexpr uint8_t MAX_SCREEN_MARGIN = 150;
   static constexpr uint8_t SCREEN_MARGIN_SMALL_STEP = 1;
   static constexpr uint8_t SCREEN_MARGIN_LARGE_STEP = 5;
-  static constexpr uint8_t MAX_WORD_SPACING = 4;
+  static constexpr uint8_t MAX_WORD_SPACING = WordSpacing::MAX_VALUE;
+  static void formatWordSpacingSlider(int value, char* buffer, size_t length);
+  static constexpr uint8_t MAX_CHARACTER_SPACING = 10;
+  static int8_t characterSpacingLevel(uint8_t value) {
+    return static_cast<int8_t>(std::min<uint8_t>(value, MAX_CHARACTER_SPACING)) - 5;
+  }
+  static void formatCharacterSpacing(int value, char* buffer, size_t length);
   static constexpr uint16_t DEFAULT_READING_IDLE_TIME_THRESHOLD_SECONDS = 5 * 60;
   static constexpr uint16_t MIN_READING_IDLE_TIME_THRESHOLD_SECONDS = 30;
   static constexpr uint16_t MAX_READING_IDLE_TIME_THRESHOLD_SECONDS = 10 * 60;
@@ -664,21 +788,16 @@ class CrossPointSettings : public PersistableStore<CrossPointSettings> {
   static constexpr size_t MAX_DEVICE_NAME_LENGTH = sizeof(deviceName) - 1;
 
   uint16_t getPowerButtonWakeDuration() const {
-    return (shortPwrBtn == CrossPointSettings::SHORT_PWRBTN::SLEEP) ? POWER_BUTTON_WAKE_SHORT_MS
-                                                                    : POWER_BUTTON_WAKE_LONG_MS;
+    return shortPowerPressWakes() ? POWER_BUTTON_WAKE_SHORT_MS : POWER_BUTTON_WAKE_LONG_MS;
   }
 
-  bool shouldShowClockInReader() const { return hideClock == HIDE_CLOCK_NEVER; }
-  bool shouldShowClockOutsideReader() const {
-    return hideClock == HIDE_CLOCK_NEVER || hideClock == HIDE_CLOCK_IN_READER;
+  bool shortPowerPressWakes() const { return shortPwrBtn == SLEEP || shortPwrBtn == WAKE_ONLY; }
+
+  bool usesQuickResumeSleep(bool fromTimeout) const {
+    return sleepScreen == QUICK_RESUME || (fromTimeout && quickResumeSleepScreen == QUICK_RESUME_AFTER_TIMEOUT);
   }
-  bool shouldTrackReadingStats() const {
-#ifdef CROSSSMUDGE_ENABLE_READING_STATS_TOGGLE
-    return trackReadingStats != 0;
-#else
-    return true;
-#endif
-  }
+
+  bool shouldTrackReadingStats() const { return trackReadingStats != 0; }
   static const char* getDefaultDeviceName();
   const char* getEffectiveDeviceName() const;
   uint16_t getReadingIdleTimeThresholdSeconds() const;
@@ -711,30 +830,11 @@ class CrossPointSettings : public PersistableStore<CrossPointSettings> {
   void toJson(JsonDocument& doc) const;
   bool fromJson(JsonVariantConst doc, bool importingCrossPoint = false);
 
-  struct StatusBarSpec {
-    bool showChapterPageCount = false;
-    bool showBookProgressPercent = false;
-    bool showStablePageNumbers = false;
-    uint8_t titleMode = HIDE_TITLE;
-    uint8_t timeLeftMode = TIME_LEFT_HIDE;
-    bool showBattery = false;
-    bool showBatteryPercent = false;
-    bool showClock = false;
-    uint8_t progressBarMode = HIDE_PROGRESS;
-    uint8_t progressBarHeightPx = 0;
-    uint8_t xtcMode = XTC_STATUS_BAR_HIDE;
-
-    bool textLaneVisible(bool clockAvailable) const {
-      return showChapterPageCount || showBookProgressPercent || showStablePageNumbers || titleMode != HIDE_TITLE ||
-             timeLeftMode != TIME_LEFT_HIDE || showBattery || (showClock && clockAvailable);
-    }
-    bool showsProgressBar() const { return progressBarMode != HIDE_PROGRESS; }
-    bool showsTitle() const { return titleMode != HIDE_TITLE; }
-  };
-
-  StatusBarSpec statusBarSpec() const;
+  static bool parseReaderStatusBars(JsonVariantConst json, ReaderStatusBarsPayload& config);
+  ReaderStatusBarConfig readerStatusBar(ReaderStatusBarPosition position) const;
+  void setReaderStatusBar(ReaderStatusBarPosition position, const ReaderStatusBarConfig& config);
   ReaderRenderSpec readerRenderSpec(uint16_t viewportWidth, uint16_t viewportHeight,
-                                    EpubRenderMode renderMode = EpubRenderMode::CrossSmudgeDefault) const;
+                                    EpubRenderMode renderMode = EpubRenderMode::CrossInkDefault) const;
 
   static void validateFrontButtonMapping(CrossPointSettings& settings);
   static void validateReaderFrontButtonMapping(CrossPointSettings& settings);
@@ -760,6 +860,7 @@ class CrossPointSettings : public PersistableStore<CrossPointSettings> {
  public:
   float getReaderLineCompression() const;
   unsigned long getSleepTimeoutMs() const;
+  static bool isRefreshNeverAvailable();
   int getRefreshFrequency() const;
 };
 

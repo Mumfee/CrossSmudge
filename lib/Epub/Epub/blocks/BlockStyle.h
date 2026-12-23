@@ -15,7 +15,16 @@ struct BlockStyle {
   // the remaining space into a single gap.
   static constexpr float MAX_HORIZONTAL_INSET_EM = 2.0f;
 
+  // Zero keeps the reader font. Scale is layout-only Q8 relative to the
+  // user's body size; cached lines retain only the resolved size and height.
+  uint16_t fontScale = 256;
+  uint8_t fontSize = 0;
+  uint16_t lineHeight = 0;
+  int16_t ruledTextOffset = 0;
+
   CssTextAlign alignment = CssTextAlign::Justify;
+  // Layout-only source alignment, kept separately from the reader prose override.
+  CssTextAlign publisherAlignment = CssTextAlign::None;
 
   // Spacing (in pixels)
   int16_t marginTop = 0;
@@ -37,6 +46,9 @@ struct BlockStyle {
   // a full line-height gap when the <br> block stays empty (section-break use case).
   // NOT propagated through getCombinedBlockStyle so it can't leak into sibling blocks.
   bool fromBrElement = false;
+  // Layout-only marker for a figure, quotation, verse or deliberately aligned
+  // container; its descendant blocks should not adopt the prose preference.
+  bool keepPublisherAlignment = false;
 
   // Combined insets (margin + padding)
   [[nodiscard]] int16_t leftInset() const { return marginLeft + paddingLeft; }
@@ -89,6 +101,9 @@ struct BlockStyle {
         result.textIndent = textIndent;
         result.textIndentDefined = true;
       }
+      if (child.publisherAlignment == CssTextAlign::None) {
+        result.publisherAlignment = publisherAlignment;
+      }
       if (!child.textAlignDefined && textAlignDefined) {
         result.alignment = alignment;
         result.textAlignDefined = true;
@@ -136,6 +151,7 @@ struct BlockStyle {
       blockStyle.textIndentDefined = true;
     }
     blockStyle.textAlignDefined = cssStyle.hasTextAlign();
+    if (blockStyle.textAlignDefined) blockStyle.publisherAlignment = cssStyle.textAlign;
     // User setting overrides CSS, unless "Book's Style" alignment setting is selected
     if (paragraphAlignment == CssTextAlign::None) {
       blockStyle.alignment = blockStyle.textAlignDefined ? cssStyle.textAlign : CssTextAlign::Justify;

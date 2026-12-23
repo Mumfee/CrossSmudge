@@ -16,10 +16,19 @@ void utf8TruncateChars(std::string& str, size_t numChars);
 // Hangul jamo. Needed because the device fonts have no combining-mark positioning
 // or decomposed Hangul glyphs, so NFD text otherwise renders broken or blank.
 std::string utf8ComposeNfc(const std::string& in);
+// Returns the composed codepoint, or zero when the pair does not compose.
+uint32_t utf8ComposePair(uint32_t base, uint32_t mark);
 
 // Compose a null-terminated display buffer without allocating or growing it.
 // Uncomposed bytes (including malformed UTF-8) are preserved unchanged.
 void utf8ComposeNfcInPlace(char* buffer);
+
+// The base letter a precomposed codepoint decomposes to, or 0 when there is
+// none ("e-acute" -> "e", but "o-slash" -> 0: it is a letter in its own right,
+// not o-with-stroke). Lives here rather than in a caller because the compose
+// table is a multi-KB static array: a second includer would be a second copy
+// in flash.
+uint32_t utf8DecomposedBase(uint32_t cp);
 
 // Returns true when text contains at least one Unicode letter/number-like
 // codepoint that can be sent to dictionary lookup. Punctuation, symbols,
@@ -38,9 +47,10 @@ std::string utf8CleanLookupWord(const std::string& text);
 // incomplete trailing bytes are excluded.
 int utf8SafeTruncateBuffer(const char* buf, int len);
 
-// Returns true for CJK characters that allow line breaks on either side without hyphenation.
-// Covers CJK Unified Ideographs, Hiragana, Katakana, Hangul Syllables, CJK punctuation,
-// and fullwidth forms — the ranges where word boundaries are implicit per character.
+// Returns true for CJK characters that break without hyphenation. Covers CJK Unified Ideographs,
+// Hiragana, Katakana, Hangul, CJK punctuation, and fullwidth forms. Han and Kana have implicit
+// word boundaries per character; Hangul is space-delimited, so layout keeps Hangul words whole
+// (see utf8IsHangul) and splits one without a hyphen only through the hyphenation path.
 inline bool utf8IsCjkBreakable(const uint32_t cp) {
   return (cp >= 0x1100 && cp <= 0x11FF)        // Hangul Jamo
          || (cp >= 0x3000 && cp <= 0x303F)     // CJK Symbols and Punctuation
@@ -57,6 +67,16 @@ inline bool utf8IsCjkBreakable(const uint32_t cp) {
          || (cp >= 0xFF65 && cp <= 0xFFEF)     // Halfwidth Katakana / Hangul
          || (cp >= 0x20000 && cp <= 0x2A6DF)   // CJK Extension B
          || (cp >= 0x2A700 && cp <= 0x2B73F);  // CJK Extension C
+}
+
+// Returns true for Hangul letters. Korean separates words with spaces, so a boundary touching
+// Hangul is never an implicit line-break opportunity (CSS word-break: keep-all).
+inline bool utf8IsHangul(const uint32_t cp) {
+  return (cp >= 0x1100 && cp <= 0x11FF)      // Hangul Jamo
+         || (cp >= 0x3130 && cp <= 0x318F)   // Hangul Compatibility Jamo
+         || (cp >= 0xA960 && cp <= 0xA97F)   // Hangul Jamo Extended-A
+         || (cp >= 0xAC00 && cp <= 0xD7FF)   // Hangul Syllables, Hangul Jamo Extended-B
+         || (cp >= 0xFFA0 && cp <= 0xFFDC);  // Halfwidth Hangul
 }
 
 // Returns true for any codepoint in a CJK script block (Han, Kana, Hangul, Bopomofo,
@@ -103,6 +123,26 @@ inline bool utf8IsCjkWordCharacter(const uint32_t cp) {
          || (cp >= 0x20000 && cp <= 0x2EBEF)   // CJK Extensions B-F
          || (cp >= 0x2F800 && cp <= 0x2FA1F)   // CJK Compatibility Ideographs Supplement
          || (cp >= 0x30000 && cp <= 0x323AF);  // CJK Extensions G-H
+}
+
+// Writes cp as UTF-8 (1-4 bytes, no terminator) and returns the position after it.
+inline char* utf8AppendCodepoint(char* output, const uint32_t codepoint) {
+  if (codepoint < 0x80) {
+    *output++ = static_cast<char>(codepoint);
+  } else if (codepoint < 0x800) {
+    *output++ = static_cast<char>(0xC0 | (codepoint >> 6));
+    *output++ = static_cast<char>(0x80 | (codepoint & 0x3F));
+  } else if (codepoint < 0x10000) {
+    *output++ = static_cast<char>(0xE0 | (codepoint >> 12));
+    *output++ = static_cast<char>(0x80 | ((codepoint >> 6) & 0x3F));
+    *output++ = static_cast<char>(0x80 | (codepoint & 0x3F));
+  } else {
+    *output++ = static_cast<char>(0xF0 | (codepoint >> 18));
+    *output++ = static_cast<char>(0x80 | ((codepoint >> 12) & 0x3F));
+    *output++ = static_cast<char>(0x80 | ((codepoint >> 6) & 0x3F));
+    *output++ = static_cast<char>(0x80 | (codepoint & 0x3F));
+  }
+  return output;
 }
 
 // Returns true for Unicode combining diacritical marks that should not advance the cursor.

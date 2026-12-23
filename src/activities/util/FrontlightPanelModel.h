@@ -4,6 +4,8 @@
 #include <memory>
 #include <string>
 
+#include "util/ReaderBookProgress.h"
+
 class Activity;
 
 enum class FrontlightPanelAction : uint8_t {
@@ -26,21 +28,25 @@ constexpr bool hasFrontlightActiveReaderBook(const bool isReaderActivity, const 
   return isReaderActivity && currentBookValid;
 }
 
-constexpr bool shouldShowStickyReaderDetails(const bool hasStickyReaderDetailsPanel, const bool hasFrontlight,
-                                             const bool activeReaderBook) {
-  return hasStickyReaderDetailsPanel && !hasFrontlight && activeReaderBook;
+// Every touch reader can show book details when there are no light controls.
+constexpr bool shouldShowReaderDetails(const bool hasFrontlight, const bool activeReaderBook) {
+  return !hasFrontlight && activeReaderBook;
 }
 
-constexpr bool supportsFrontlightDrawer(const bool hasTouchHardware, const bool hasFrontlight,
-                                        const bool hasReaderDetailsPanel = false) {
-  return hasTouchHardware && (hasFrontlight || hasReaderDetailsPanel);
+constexpr bool supportsReaderTopDrawer(const bool hasTouchHardware, const bool hasFrontlight,
+                                       const bool isReaderActivity) {
+  return hasTouchHardware && (hasFrontlight || isReaderActivity);
 }
 
 struct FrontlightPanelBookDetails {
   std::string title;
   std::string author;
   std::string chapter;
+  uint32_t chapterPage = 0;
+  uint32_t chapterPageCount = 0;
+  bool chapterPageCountEstimated = false;
   int progressPercent = 0;
+  ReaderTimeLeftLabels timeLeft;
 };
 
 struct FrontlightDrawerState {
@@ -52,16 +58,18 @@ struct FrontlightPanelResult {
   FrontlightPanelAction action = FrontlightPanelAction::None;
   FrontlightDrawerState state{};
   bool activeEpub = false;
+  bool ttfRenderingChanged = false;
   std::string bookPath;
 };
 
 struct FrontlightPanelContext {
   Activity* sourceActivity = nullptr;
   // An open reader of any supported format. This controls reader header chrome
-  // and Home navigation; EPUB-only actions remain gated by activeEpub.
+  // and Home navigation; activeEpub identifies the reader save/handoff path.
   bool activeReaderBook = false;
   bool activeEpub = false;
   bool showReaderDetails = false;
+  bool showReadingStatsAction = true;
   std::string bookTitle;
   std::string bookPath;
   FrontlightPanelBookDetails bookDetails;

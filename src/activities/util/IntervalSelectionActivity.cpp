@@ -1,14 +1,17 @@
 #include "IntervalSelectionActivity.h"
 
+#include <FontCacheManager.h>
 #include <GfxRenderer.h>
-#include <HalGPIO.h>
 #include <I18n.h>
+#include <Logging.h>
+#include <Memory.h>
 
 #include <algorithm>
 #include <cstdio>
 #include <utility>
 
-#include "DeviceCapabilities.h"
+#include "CrossPointSettings.h"
+#include "SdCardFontSystem.h"
 #include "components/SliderValue.h"
 #include "components/TouchActionButtons.h"
 #include "components/TouchHeaderBackButton.h"
@@ -32,14 +35,13 @@ constexpr int16_t READER_SLIDER_CONTROL_HEIGHT = 30;
 constexpr int16_t READER_SLIDER_SCALE_GAP = 4;
 #endif
 
-Rect touchStepButtonRect(const Rect& screen, const int index) {
+Rect touchStepButtonRect(const Rect& screen, const int index, const int top) {
   const int totalWidth = TOUCH_STEP_BUTTON_SIZE * 4 + TOUCH_STEP_BUTTON_GAP * 3;
   const int x = screen.x + (screen.width - totalWidth) / 2 + index * (TOUCH_STEP_BUTTON_SIZE + TOUCH_STEP_BUTTON_GAP);
-  return Rect{x, 220, TOUCH_STEP_BUTTON_SIZE, TOUCH_STEP_BUTTON_SIZE};
+  return Rect{x, top, TOUCH_STEP_BUTTON_SIZE, TOUCH_STEP_BUTTON_SIZE};
 }
 
-Rect touchStepLabelRect(const Rect& screen, const int index) {
-  constexpr int top = 176;
+Rect touchStepLabelRect(const Rect& screen, const int index, const int top) {
   const int width = screen.width / 4;
   const int x = screen.x + index * width;
   const int right = index == 3 ? screen.x + screen.width : x + width;
@@ -76,7 +78,7 @@ IntervalSelectionActivity::IntervalSelectionActivity(
     const StrId valueFormatId, const bool readerActivity, const bool allowPowerAsConfirm,
     const bool ignoreInitialConfirmRelease, const bool showPercentValue, const StrId maxBoundaryLabelId,
     const bool overrideDisabledReaderTouchscreen, const bool showTouchHeaderBackButton, ValueFormatter valueFormatter,
-    const int tapStep, const bool useReaderSlider)
+    const int tapStep, const bool useReaderSlider, const ReaderPreviewSetting readerPreviewSetting)
     : Activity(activityName, renderer, mappedInput),
       titleId(titleId),
       valueFormatId(valueFormatId),
@@ -96,10 +98,12 @@ IntervalSelectionActivity::IntervalSelectionActivity(
       tapStep(tapStep),
 #if CROSSINK_APP_CAP_TOUCH
       useReaderSlider(useReaderSlider),
+      readerPreviewSetting(readerPreviewSetting),
       uiTarget(makeUiTarget(renderer)),
       app(uiTarget, uiTarget.deviceContext())
 #else
-      useReaderSlider(useReaderSlider)
+      useReaderSlider(useReaderSlider),
+      readerPreviewSetting(readerPreviewSetting)
 #endif
 {
 }
@@ -141,6 +145,8 @@ void IntervalSelectionActivity::formatValue(char* const buf, const size_t len) c
 void IntervalSelectionActivity::formatEndpoint(const int endpoint, char* const buf, const size_t len) const {
   if (maxBoundaryLabelId != StrId::STR_NONE_OPT && endpoint == maxValue) {
     snprintf(buf, len, "%s", I18N.get(maxBoundaryLabelId));
+  } else if (valueFormatter) {
+    valueFormatter(endpoint, buf, len);
   } else if (showPercentValue) {
     snprintf(buf, len, "%d%%", endpoint);
   } else {
@@ -185,8 +191,14 @@ void IntervalSelectionActivity::buildSliderScreen(UiApp::ScreenType& screen) {
   const int16_t controlTopInset = static_cast<int16_t>(lineHeight + READER_SLIDER_SCALE_GAP);
   const int16_t top = std::max<int16_t>(
       0, static_cast<int16_t>((screen.body().height - READER_SLIDER_CONTROL_HEIGHT) / 2 - controlTopInset));
-  screen.spacer(top);
-  const fui::Rect row = screen.takeTop(rowHeight);
+  const bool hasReaderPreview = readerPreviewSetting != ReaderPreviewSetting::None;
+  screen.spacer(hasReaderPreview ? 0 : top);
+  const fui::Rect row = hasReaderPreview ? screen.takeBottom(rowHeight) : screen.takeTop(rowHeight);
+  if (hasReaderPreview) {
+    const int previewTop = header.y + header.height;
+    readerPreviewArea =
+        Rect{touchScreen.x, previewTop, touchScreen.width, std::max(0, row.y - metrics.verticalSpacing - previewTop)};
+  }
   const fui::Rect band{row.x, static_cast<int16_t>(row.y + controlTopInset), row.width, READER_SLIDER_CONTROL_HEIGHT};
   const int16_t stepWidth = std::max<int16_t>(band.height, screen.theme().rowHeight);
   const int16_t sideGap = static_cast<int16_t>(stepWidth + screen.theme().spaceSm);
@@ -241,8 +253,18 @@ void IntervalSelectionActivity::buildSliderScreen(UiApp::ScreenType& screen) {
   fui::TextStyle endpointStyle = screen.theme().bodyText;
   endpointStyle.align = fui::TextAlign::Center;
   const int16_t endpointY = static_cast<int16_t>(band.bottom() + READER_SLIDER_SCALE_GAP);
-  screen.target().text(fui::Rect{band.x, endpointY, stepWidth, lineHeight}, minimumLabel, endpointStyle);
-  screen.target().text(fui::Rect{plusX, endpointY, stepWidth, lineHeight}, maximumLabel, endpointStyle);
+  const int16_t minimumWidth = std::min<int16_t>(
+      band.width / 2,
+      std::max(stepWidth, screen.target().measureText(endpointStyle.font, minimumLabel, endpointStyle).width));
+  screen.target().text(fui::Rect{band.x, endpointY, minimumWidth, lineHeight}, minimumLabel, endpointStyle);
+
+  // Anchor the maximum label to the centered + text, leaving the button's outer padding clear.
+  const int16_t plusWidth = screen.target().measureText(step.text.font, "+", step.text).width;
+  const int16_t maximumRight = static_cast<int16_t>(plusX + (stepWidth - plusWidth) / 2 + plusWidth);
+  const int16_t maximumLeft = static_cast<int16_t>(band.x + band.width / 2);
+  endpointStyle.align = fui::TextAlign::Right;
+  screen.target().text(fui::Rect{maximumLeft, endpointY, static_cast<int16_t>(maximumRight - maximumLeft), lineHeight},
+                       maximumLabel, endpointStyle);
 }
 
 void IntervalSelectionActivity::onSliderEvent(const fui::ActionEvent& event, void* user) {
@@ -262,6 +284,36 @@ void IntervalSelectionActivity::onStepEvent(const fui::ActionEvent& event, void*
 
 void IntervalSelectionActivity::onEnter() {
   Activity::onEnter();
+  if (readerPreviewSetting != ReaderPreviewSetting::None) {
+    previewModel = makeUniqueNoThrow<SampleReaderPreviewModel>();
+    if (!previewModel || !previewModel->captureParagraph(READER_PREVIEW_PARAGRAPH)) {
+      LOG_ERR("INTV", "Could not prepare reader settings preview");
+      previewModel.reset();
+    }
+    RenderLock lock;
+    sdFontSystem.ensureLoaded(renderer);
+    if (auto* fcm = renderer.getFontCacheManager(); previewModel && fcm) {
+      // Cold SD bitmap fonts need their glyphs prepared before measuring or drawing the sample.
+      const char* previewText = READER_PREVIEW_PARAGRAPH;
+      std::unique_ptr<char[]> guideText;
+      if (SETTINGS.guideReadingEnabled) {
+        constexpr char guideDot[] = "\xc2\xb7";
+        constexpr size_t guideTextSize = sizeof(READER_PREVIEW_PARAGRAPH) + sizeof(guideDot) - 1;
+        // Keep the combined paragraph off the activity's limited stack; free it after prewarming.
+        guideText = makeUniqueNoThrow<char[]>(guideTextSize);
+        if (guideText) {
+          snprintf(guideText.get(), guideTextSize, "%s%s", READER_PREVIEW_PARAGRAPH, guideDot);
+          previewText = guideText.get();
+        } else {
+          LOG_ERR("INTV", "Could not allocate guide reading preview text");
+        }
+      }
+      const uint8_t styles = SETTINGS.focusReadingEnabled ? 0x03 : 0x01;
+      if (!fcm->prewarmCache(SETTINGS.getReaderFontId(), previewText, styles)) {
+        LOG_ERR("INTV", "Could not prepare reader settings preview glyphs");
+      }
+    }
+  }
   ignoreConfirmRelease = ignoreConfirmRelease || mappedInput.isPressed(MappedInputManager::Button::Confirm);
   ignoreBackRelease = mappedInput.isPressed(MappedInputManager::Button::Back);
   ignorePowerRelease = mappedInput.isPressed(MappedInputManager::Button::Power);
@@ -281,6 +333,7 @@ void IntervalSelectionActivity::onEnter() {
 }
 
 void IntervalSelectionActivity::onExit() {
+  previewModel.reset();
   if (overrideDisabledReaderTouchscreen) {
     mappedInput.setReaderTouchscreenOverride(false);
   }
@@ -303,8 +356,79 @@ void IntervalSelectionActivity::drawStepHintLine(const int y, const StrId labelI
     snprintf(stepText, sizeof(stepText), "%d", step);
   }
   char line[64];
-  snprintf(line, sizeof(line), "%s %s", I18N.get(labelId), stepText);
+  snprintf(line, sizeof(line), "%s: %s", I18N.get(labelId), stepText);
   renderer.drawCenteredText(SMALL_FONT_ID, y, line, true);
+}
+
+void IntervalSelectionActivity::renderReaderPreview(const Rect& area) {
+  if (readerPreviewSetting == ReaderPreviewSetting::None || area.width <= 0 || area.height <= 0) return;
+  const auto& metrics = UITheme::getInstance().getMetrics();
+  const int labelHeight = renderer.getTextHeight(UI_10_FONT_ID);
+  const bool isMarginPreview = readerPreviewSetting == ReaderPreviewSetting::VerticalMargin ||
+                               readerPreviewSetting == ReaderPreviewSetting::HorizontalMargin;
+  // Margin previews measure from the header bottom, without an extra UI gap.
+  const int topPadding = isMarginPreview ? 0 : metrics.verticalSpacing + metrics.previewPadding;
+  const int textHeight = area.height - labelHeight - topPadding - metrics.previewPadding - 4;
+  if (textHeight <= 0) return;
+  const int labelY = area.y + area.height - metrics.previewPadding - labelHeight;
+  renderer.drawLine(area.x, labelY - 4, area.x + area.width - 1, labelY - 4);
+  renderer.drawText(UI_10_FONT_ID, area.x + metrics.previewPadding, labelY, tr(STR_PREVIEW));
+  if (!previewModel) {
+    renderer.drawCenteredText(UI_12_FONT_ID, area.y + area.height / 2, tr(STR_PREVIEW_UNAVAILABLE));
+    return;
+  }
+
+  const int fontId = SETTINGS.getReaderFontId();
+  const uint8_t lineHeight = readerPreviewSetting == ReaderPreviewSetting::LineSpacing
+                                 ? CrossPointSettings::clampedLineHeightPercent(static_cast<uint8_t>(value))
+                                 : SETTINGS.lineHeightPercent;
+  const uint8_t wordSpacing =
+      readerPreviewSetting == ReaderPreviewSetting::WordSpacing ? WordSpacing::fromSlider(value) : SETTINGS.wordSpacing;
+  const int marginX =
+      readerPreviewSetting == ReaderPreviewSetting::HorizontalMargin ? value : SETTINGS.screenMarginHorizontal;
+  const int marginVertical =
+      readerPreviewSetting == ReaderPreviewSetting::VerticalMargin ? value : SETTINGS.screenMarginVertical;
+  const int marginY = marginVertical * textHeight / std::max(1, static_cast<int>(renderer.getScreenHeight()));
+  const int left = area.x + metrics.previewPadding + marginX;
+  const int top = area.y + topPadding + marginY;
+  const int width = std::max(1, area.width - metrics.previewPadding * 2 - marginX * 2);
+  const int height = std::max(0, textHeight - marginY * 2);
+  renderer.beginTextClip(left, top, width, height);
+  previewModel->renderText(
+      renderer, fontId, left, top, width, lineHeight, wordSpacing, SETTINGS.paragraphAlignment,
+      SETTINGS.focusReadingEnabled, SETTINGS.guideReadingEnabled, true, top + height,
+      CrossPointSettings::characterSpacingLevel(
+          readerPreviewSetting == ReaderPreviewSetting::CharacterSpacing ? value : SETTINGS.characterSpacing),
+      SETTINGS.ruledLines);
+  renderer.endTextClip();
+}
+
+Rect IntervalSelectionActivity::pickerHeaderRect() const {
+  Rect header = showTouchHeaderBackButton ? TouchHeaderBackButton::headerRect(renderer, mappedInput)
+                                          : TouchHeaderBackButton::standardHeaderRect(renderer);
+  const Rect safe = UITheme::getInstance().getScreenSafeArea(renderer, !mappedInput.hasTouchHardware(), false);
+  header.x = safe.x;
+  header.width = safe.width;
+  return header;
+}
+
+IntervalSelectionLayout IntervalSelectionActivity::legacyLayout() const {
+  const auto& metrics = UITheme::getInstance().getMetrics();
+  const bool touch = mappedInput.hasTouchHardware();
+  const Rect safe = UITheme::getInstance().getScreenSafeArea(renderer, !touch, false);
+  const Rect header = pickerHeaderRect();
+  const int gap = std::max(4, metrics.verticalSpacing);
+  const int top = std::max(safe.y, header.y + header.height) + gap;
+  const int bottom = (touch ? touchActionLayout(safe).buttons[0].y : safe.y + safe.height) - gap;
+  const int stepsHeight = touch ? TOUCH_STEP_BUTTON_SIZE : 2 * renderer.getLineHeight(SMALL_FONT_ID) + 4;
+  return intervalSelectionLayout(top, bottom, renderer.getLineHeight(UI_12_FONT_ID), stepsHeight, gap,
+                                 readerPreviewSetting != ReaderPreviewSetting::None);
+}
+
+Rect IntervalSelectionActivity::legacyBarRect() const {
+  const Rect safe = UITheme::getInstance().getScreenSafeArea(renderer, !mappedInput.hasTouchHardware(), false);
+  const int width = std::min(360, std::max(0, safe.width - 40));
+  return Rect{safe.x + (safe.width - width) / 2, legacyLayout().barY, width, IntervalSelectionLayout::barHeight};
 }
 
 void IntervalSelectionActivity::loop() {
@@ -350,18 +474,23 @@ void IntervalSelectionActivity::loop() {
   int ty = 0;
   const Rect touchScreen = UITheme::getInstance().getScreenSafeArea(renderer, !mappedInput.hasTouchHardware(), false);
 #if CROSSINK_APP_CAP_TOUCH
-  const int screenWidth = renderer.getScreenWidth();
-  const int barWidth = std::min(360, std::max(0, screenWidth - 40));
-  constexpr int barHeight = 16;
-  const int barX = std::max(0, (screenWidth - barWidth) / 2);
-  const int barY = 140;
-  const bool useLegacyTouchBar = !usesReaderSlider();
+  const auto layout = legacyLayout();
+  const Rect bar = legacyBarRect();
+  const int barWidth = bar.width;
+  const int barX = bar.x;
+  const int barY = bar.y;
+  const int barTouchBottom =
+      std::min(barY + bar.height + 20, layout.showSteps ? layout.stepsY : touchActionLayout(touchScreen).buttons[0].y);
+  const auto touchesBar = [&](const int x, const int y) {
+    return x >= barX && x < barX + barWidth && y >= barY - 20 && y < barTouchBottom;
+  };
+  const bool useLegacyTouchBar = !usesReaderSlider() && layout.visible && barWidth >= 8;
   // Live drag on the slider: once a touch lands on the bar, the value follows the
   // finger until release. Runs before the Back/Confirm handlers because the release
   // of a drag can also register as a swipe (e.g. the left-edge rightward back
   // gesture) — the drag must consume it so it can't cancel or confirm the dialog.
   if (useLegacyTouchBar && mappedInput.isScreenTouchHeld(tx, ty)) {
-    if (draggingBar || (ty >= barY - 20 && ty < barY + barHeight + 20 && tx >= barX && tx < barX + barWidth)) {
+    if (draggingBar || touchesBar(tx, ty)) {
       draggingBar = true;
       const int range = std::max(1, maxValue - minValue);
       const int dragged =
@@ -377,8 +506,7 @@ void IntervalSelectionActivity::loop() {
     draggingBar = false;
     int tapX = 0;
     int tapY = 0;
-    if (mappedInput.wasScreenTapped(tapX, tapY) && tapY >= barY - 20 && tapY < barY + barHeight + 20 && tapX >= barX &&
-        tapX < barX + barWidth) {
+    if (mappedInput.wasScreenTapped(tapX, tapY) && touchesBar(tapX, tapY)) {
       const int range = std::max(1, maxValue - minValue);
       value = tappedValue(minValue + (tapX - barX) * range / std::max(1, barWidth - 1));
       requestUpdate();
@@ -434,7 +562,7 @@ void IntervalSelectionActivity::loop() {
 
 #if CROSSINK_APP_CAP_TOUCH
   if (useLegacyTouchBar && mappedInput.wasScreenTapped(tx, ty)) {
-    if (ty >= barY - 20 && ty < barY + barHeight + 20 && tx >= barX && tx < barX + barWidth) {
+    if (touchesBar(tx, ty)) {
       const int range = std::max(1, maxValue - minValue);
       value = tappedValue(minValue + (tx - barX) * range / std::max(1, barWidth - 1));
       requestUpdate();
@@ -442,9 +570,9 @@ void IntervalSelectionActivity::loop() {
     }
 
     if (mappedInput.hasTouch()) {
-      for (int index = 0; index < 4; ++index) {
-        const Rect stepRect = usesTextTouchStepControls() ? touchStepLabelRect(touchScreen, index)
-                                                          : touchStepButtonRect(touchScreen, index);
+      for (int index = 0; layout.showSteps && index < 4; ++index) {
+        const Rect stepRect = usesTextTouchStepControls() ? touchStepLabelRect(touchScreen, index, layout.stepsY)
+                                                          : touchStepButtonRect(touchScreen, index, layout.stepsY);
         if (!contains(stepRect, tx, ty)) continue;
         constexpr int deltas[] = {-1, -1, 1, 1};
         const int step = (index == 0 || index == 3) ? largeStep : smallStep;
@@ -456,12 +584,12 @@ void IntervalSelectionActivity::loop() {
     }
 
     if (ty >= renderer.getScreenHeight() - 80) {
-      if (tx < screenWidth / 3) {
+      if (tx < renderer.getScreenWidth() / 3) {
         ActivityResult result;
         result.isCancelled = true;
         setResult(std::move(result));
         finish();
-      } else if (tx > screenWidth * 2 / 3) {
+      } else if (tx > renderer.getScreenWidth() * 2 / 3) {
         setResult(IntervalResult{static_cast<uint32_t>(value)});
         finish();
       }
@@ -470,32 +598,29 @@ void IntervalSelectionActivity::loop() {
   }
 #endif
 
-  buttonNavigator.onPressAndContinuous({MappedInputManager::Button::Left}, [this] { adjustValue(-smallStep); });
-  buttonNavigator.onPressAndContinuous({MappedInputManager::Button::Right}, [this] { adjustValue(smallStep); });
+  const bool characterSpacing = titleId == StrId::STR_CHARACTER_SPACING && !mappedInput.hasTouchHardware();
+  const auto decrease = characterSpacing ? mappedInput.frontSliderDecreaseButton() : MappedInputManager::Button::Left;
+  const auto increase = characterSpacing ? mappedInput.frontSliderIncreaseButton() : MappedInputManager::Button::Right;
+  buttonNavigator.onPressAndContinuous({decrease}, [this] { adjustValue(-smallStep); });
+  buttonNavigator.onPressAndContinuous({increase}, [this] { adjustValue(smallStep); });
 
-  // On edge-button boards (X3, X4 Pro) the side buttons sit on the left/right edges of the screen rather
-  // than as a vertical up/down rocker (X4), so BTN_UP is physically the left button and BTN_DOWN the right
-  // one. Flip the large-step direction there so the left button decreases and the right button increases.
-  const int upDelta = deviceHasEdgeSideButtons(gpio) ? -largeStep : largeStep;
-  const int downDelta = deviceHasEdgeSideButtons(gpio) ? largeStep : -largeStep;
-  buttonNavigator.onPressAndContinuous({MappedInputManager::Button::Up}, [this, upDelta] { adjustValue(upDelta); });
-  buttonNavigator.onPressAndContinuous({MappedInputManager::Button::Down},
-                                       [this, downDelta] { adjustValue(downDelta); });
+  buttonNavigator.onPressAndContinuous({mappedInput.sliderIncreaseButton()}, [this] { adjustValue(largeStep); });
+  buttonNavigator.onPressAndContinuous({mappedInput.sliderDecreaseButton()}, [this] { adjustValue(-largeStep); });
 }
 
 void IntervalSelectionActivity::render(RenderLock&&) {
   renderer.clearScreen();
 
   const auto& metrics = UITheme::getInstance().getMetrics();
-  const int screenWidth = renderer.getScreenWidth();
   const Rect safe = UITheme::getInstance().getScreenSafeArea(renderer, !mappedInput.hasTouchHardware(), false);
   const Rect touchScreen = safe;
 
 #if CROSSINK_APP_CAP_TOUCH
   if (usesReaderSlider()) {
     uiReady = false;
-    app.render();
+    renderUiApp(app, uiTarget);
     uiReady = true;
+    renderReaderPreview(readerPreviewArea);
 
     const Rect header = TouchHeaderBackButton::headerRect(renderer, mappedInput);
     TouchHeaderBackButton::draw(renderer, header, I18N.get(titleId), readerActivity);
@@ -507,13 +632,7 @@ void IntervalSelectionActivity::render(RenderLock&&) {
   }
 #endif
 
-  // The Auto Page Turn picker has no touch back button. Keep its title in the
-  // normal-height header rather than centering it in the taller touch-navigation
-  // header, which puts the title against the divider.
-  Rect header = showTouchHeaderBackButton ? TouchHeaderBackButton::headerRect(renderer, mappedInput)
-                                          : TouchHeaderBackButton::standardHeaderRect(renderer);
-  header.x = safe.x;
-  header.width = safe.width;
+  const Rect header = pickerHeaderRect();
   if (showTouchHeaderBackButton && mappedInput.hasTouchHardware()) {
     TouchHeaderBackButton::draw(renderer, header, I18N.get(titleId), readerActivity);
   } else {
@@ -522,38 +641,51 @@ void IntervalSelectionActivity::render(RenderLock&&) {
 
   char formattedValue[32] = {};
   formatValue(formattedValue, sizeof(formattedValue));
-  renderer.drawCenteredText(UI_12_FONT_ID, 90, formattedValue, true, EpdFontFamily::BOLD);
 
-  const int barWidth = std::min(360, std::max(0, screenWidth - 40));
-  constexpr int barHeight = 16;
-  const int barX = std::max(0, (screenWidth - barWidth) / 2);
-  const int barY = 140;
+  const bool hasButtonReaderPreview =
+      readerPreviewSetting != ReaderPreviewSetting::None && !mappedInput.hasTouchHardware();
+  const auto layout = legacyLayout();
+  const Rect bar = legacyBarRect();
+  const int valueY = layout.valueY;
+  const int barY = bar.y;
+  const int barX = bar.x;
+  const int barWidth = bar.width;
+  const int barHeight = bar.height;
+  if (layout.visible && barWidth >= 8) {
+    renderer.drawCenteredText(UI_12_FONT_ID, valueY, formattedValue, true, EpdFontFamily::BOLD);
 
-  renderer.drawRect(barX, barY, barWidth, barHeight);
+    renderer.drawRect(barX, barY, barWidth, barHeight);
 
-  const int range = std::max(1, maxValue - minValue);
-  const int fillWidth = (barWidth - 4) * (value - minValue) / range;
-  if (fillWidth > 0) {
-    renderer.fillRect(barX + 2, barY + 2, fillWidth, barHeight - 4);
+    const int range = std::max(1, maxValue - minValue);
+    const int fillWidth = (barWidth - 4) * (value - minValue) / range;
+    if (fillWidth > 0) {
+      renderer.fillRect(barX + 2, barY + 2, fillWidth, barHeight - 4);
+    }
+
+    const int knobX = std::max(barX + 2, barX + 2 + fillWidth - 2);
+    renderer.fillRect(knobX, barY - 4, 4, barHeight + 8, true);
+
+    if (hasButtonReaderPreview) {
+      const int previewTop = header.y + header.height;
+      const int previewBottom = valueY - metrics.verticalSpacing;
+      renderReaderPreview(Rect{safe.x, previewTop, safe.width, std::max(0, previewBottom - previewTop)});
+    }
   }
 
-  const int knobX = std::max(barX + 2, barX + 2 + fillWidth - 2);
-  renderer.fillRect(knobX, barY - 4, 4, barHeight + 8, true);
-
   if (mappedInput.hasTouch()) {
-    if (usesTextTouchStepControls()) {
+    if (layout.showSteps && usesTextTouchStepControls()) {
       char labels[4][12];
       snprintf(labels[0], sizeof(labels[0]), "%+d", -largeStep);
       snprintf(labels[1], sizeof(labels[1]), "%+d", -smallStep);
       snprintf(labels[2], sizeof(labels[2]), "%+d", smallStep);
       snprintf(labels[3], sizeof(labels[3]), "%+d", largeStep);
       for (int index = 0; index < 4; ++index) {
-        const Rect rect = touchStepLabelRect(touchScreen, index);
+        const Rect rect = touchStepLabelRect(touchScreen, index, layout.stepsY);
         const int textWidth = renderer.getTextWidth(UI_10_FONT_ID, labels[index]);
         const int textY = rect.y + (rect.height - renderer.getLineHeight(UI_10_FONT_ID)) / 2;
         renderer.drawText(UI_10_FONT_ID, rect.x + (rect.width - textWidth) / 2, textY, labels[index]);
       }
-    } else {
+    } else if (layout.showSteps) {
       auto drawButton = [&](const Rect& rect) {
         renderer.fillRectDither(rect.x, rect.y, rect.width, rect.height, Color::White);
         renderer.drawRect(rect.x, rect.y, rect.width, rect.height, true);
@@ -577,7 +709,7 @@ void IntervalSelectionActivity::render(RenderLock&&) {
       };
 
       for (int index = 0; index < 4; ++index) {
-        const Rect rect = touchStepButtonRect(touchScreen, index);
+        const Rect rect = touchStepButtonRect(touchScreen, index, layout.stepsY);
         drawButton(rect);
         drawChevron(rect, index >= 2, index == 0 || index == 3);
       }
@@ -590,10 +722,20 @@ void IntervalSelectionActivity::render(RenderLock&&) {
     // Two-line step hint: front buttons do the small step, side buttons the large step. Built from
     // separate label + value strings (rather than splitting one localized sentence) so the layout
     // doesn't depend on translators preserving a hidden separator.
-    drawStepHintLine(barY + 30, StrId::STR_STEP_HINT_FRONT, smallStep);
-    drawStepHintLine(barY + 52, StrId::STR_STEP_HINT_SIDE, largeStep);
+    if (layout.showSteps) {
+      drawStepHintLine(layout.stepsY, StrId::STR_FRONT_BUTTONS, smallStep);
+      drawStepHintLine(layout.stepsY + renderer.getLineHeight(SMALL_FONT_ID) + 4, StrId::STR_SIDE_BUTTONS, largeStep);
+    }
 
-    const auto labels = mappedInput.mapLabels(mappedInput.withBackArrow(tr(STR_BACK)), tr(STR_SELECT), "-", "+");
+    char decreaseLabel[12];
+    char increaseLabel[12];
+    snprintf(decreaseLabel, sizeof(decreaseLabel), "%+d", -smallStep);
+    snprintf(increaseLabel, sizeof(increaseLabel), "%+d", smallStep);
+    const bool increaseOnLeft = titleId == StrId::STR_CHARACTER_SPACING &&
+                                mappedInput.frontSliderIncreaseButton() == MappedInputManager::Button::Left;
+    const auto labels = mappedInput.mapLabels(mappedInput.withBackArrow(tr(STR_BACK)), tr(STR_SELECT),
+                                              increaseOnLeft ? increaseLabel : decreaseLabel,
+                                              increaseOnLeft ? decreaseLabel : increaseLabel);
     GUI.drawButtonHints(renderer, labels.btn1, labels.btn2, labels.btn3, labels.btn4, readerActivity);
   }
 

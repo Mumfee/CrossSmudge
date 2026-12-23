@@ -41,7 +41,7 @@ void EndOfBookOptions::loadOnce(const std::string& currentBookPath) {
   if (!names.empty()) {
     rowLabels.reserve(names.size() + 1);
     std::transform(names.begin(), names.end(), std::back_inserter(rowLabels), displayName);
-    rowLabels.emplace_back(tr(STR_EOB_HOME));
+    rowLabels.emplace_back(tr(STR_HOME));
     rowCount = static_cast<uint16_t>(rowLabels.size());
     for (uint16_t index = 0; index < rowCount; ++index) {
       rowItems[index].label = rowLabels[index].c_str();
@@ -78,7 +78,8 @@ void EndOfBookOptions::onRowEvent(const fui::ActionEvent& event, void* user) {
   self->app.clearTapFlash();
 }
 
-EndOfBookOptions::Action EndOfBookOptions::handleMenuInput(const MappedInputManager& input, std::string* openPath) {
+EndOfBookOptions::Action EndOfBookOptions::handleMenuInput(const MappedInputManager& input, const bool confirmReleased,
+                                                           std::string* openPath) {
   // Touch goes through the FreeInkApp: render() registered the row hit rects;
   // route the snapshot and consume the dispatched row from the returned event.
   if (uiReady.load(std::memory_order_acquire)) {
@@ -102,7 +103,7 @@ EndOfBookOptions::Action EndOfBookOptions::handleMenuInput(const MappedInputMana
   }
 
   const int selectedIndex = selector.load(std::memory_order_relaxed);
-  if (input.wasReleased(MappedInputManager::Button::Confirm)) {
+  if (confirmReleased) {
     if (selectedIndex < static_cast<int>(names.size())) {
       if (openPath) {
         *openPath = fullPath(selectedIndex);
@@ -118,19 +119,14 @@ EndOfBookOptions::Action EndOfBookOptions::handleMenuInput(const MappedInputMana
     return Action::LastPage;
   }
 
-  // Selection movement follows reader page-turn buttons: side buttons honor the
-  // configured side-button layout, while front Left/Right move on release.
-  const bool sideUsePress = SETTINGS.sideButtonLongPress == CrossPointSettings::SIDE_LONG_PRESS::SIDE_LONG_OFF;
-  const auto sideTriggered = [&](const MappedInputManager::Button button) {
-    return sideUsePress ? input.wasPressed(button) : input.wasReleased(button);
-  };
+  // Suggestions are a menu: use spatial directions rather than reader page-turn actions.
   const int itemCount = static_cast<int>(names.size()) + 1;  // + "Home" entry
-  if (sideTriggered(MappedInputManager::Button::PageBack) || input.wasReleased(MappedInputManager::Button::Left)) {
+  if (input.wasReleased(MappedInputManager::Button::Up) || input.wasReleased(MappedInputManager::Button::Left)) {
     selector.store(ButtonNavigator::previousIndex(selectedIndex, itemCount),
                    std::memory_order_relaxed);  // wraps to the bottom
     return Action::Redraw;
   }
-  if (sideTriggered(MappedInputManager::Button::PageForward) || input.wasReleased(MappedInputManager::Button::Right)) {
+  if (input.wasReleased(MappedInputManager::Button::Down) || input.wasReleased(MappedInputManager::Button::Right)) {
     selector.store(ButtonNavigator::nextIndex(selectedIndex, itemCount),
                    std::memory_order_relaxed);  // wraps to the top
     return Action::Redraw;
@@ -150,10 +146,12 @@ void EndOfBookOptions::buildListScreen(UiApp::ScreenType& screen) {
   const int titleY = safe.y + safe.height / 8;
   const int subtitleY = titleY + renderer.getLineHeight(UI_12_FONT_ID) + metrics.verticalSpacing;
   const int listTop = subtitleY + renderer.getLineHeight(UI_10_FONT_ID) + metrics.verticalSpacing * 2;
-  screen.setContentMargin(fui::Insets{
-      static_cast<int16_t>(listTop), static_cast<int16_t>(renderer.getScreenWidth() - (safe.x + safe.width)),
-      static_cast<int16_t>(renderer.getScreenHeight() - (safe.y + safe.height) + metrics.verticalSpacing),
-      static_cast<int16_t>(safe.x)});
+  setUiContentMargin(
+      screen, renderer,
+      fui::Insets{static_cast<int16_t>(listTop),
+                  static_cast<int16_t>(renderer.getScreenWidth() - (safe.x + safe.width)),
+                  static_cast<int16_t>(renderer.getScreenHeight() - (safe.y + safe.height) + metrics.verticalSpacing),
+                  static_cast<int16_t>(safe.x)});
 
   fui::ListProps props;
   props.items = rowItems.data();
@@ -191,8 +189,7 @@ void EndOfBookOptions::render(GfxRenderer& renderer, const MappedInputManager& i
   // orientation can have changed since construction (reader menu rotate), so re-derive
   // the device context before laying out.
   uiReady.store(false, std::memory_order_release);
-  app.setDevice(uiTarget.deviceContext());
-  app.render();
+  renderUiApp(app, uiTarget);
   uiReady.store(true, std::memory_order_release);
 
   const auto labels =

@@ -23,15 +23,28 @@ class SdCardFontSystem {
   SdCardFontSystem() = default;
   SdCardFontSystem(const SdCardFontSystem&) = delete;
   SdCardFontSystem& operator=(const SdCardFontSystem&) = delete;
-  /// Register the font resolver and load a saved SD font selection. When the
-  /// built-in font is selected, discovery stays deferred until font metadata
-  /// is explicitly requested.
-  void begin(GfxRenderer& renderer);
+  /// Register the font resolver even on minimal network boots. Set
+  /// loadReaderFont=false to skip font loading and discovery on every device.
+  /// Scalable-font devices always defer loading until the reader requests it.
+  void begin(GfxRenderer& renderer, bool loadReaderFont = true);
 
   /// Ensure the correct SD font family is loaded for the current settings.
   /// Call before entering the reader or after settings change.
   /// Also re-discovers if the registry has been marked dirty (e.g. by web upload).
   void ensureLoaded(GfxRenderer& renderer);
+
+  // Book-level bitmap size preferences, in 1/256 em. Font loading and cache
+  // identities are settled before layout; dictionary return reuses these hints.
+  // Changed hints may still select the same files; ensureLoaded checks that
+  // separately from catalog/file invalidation before replacing a live font.
+  void setContentSizeScales(std::array<uint16_t, 2> scales) {
+    if (manager_.setContentSizeScales(scales) &&
+        !manager_.hasResidentScalableFamily(manager_.currentFamilyName().c_str()))
+      contentSizesPending_ = true;
+  }
+
+  /// Prepare the selected built-in family before using it as a reader fallback.
+  int ensureBuiltInReaderFont(GfxRenderer& renderer);
 
   // An EPUB can own a temporary per-book settings snapshot while this system
   // repairs a missing font selection. Let that reader persist its own state.
@@ -58,6 +71,34 @@ class SdCardFontSystem {
   /// Returns 0 if not found. Used by CrossPointSettings::getReaderFontId().
   int resolveFontId(const char* familyName, uint8_t pointSize) const;
 
+  /// Whether changing point size can reuse the active scalable faces. A font
+  /// catalog update invalidates those faces even while they are still present
+  /// in PSRAM, because a replaced file must be loaded before the next preview.
+  bool canResizeResidentScalableFamilyWithoutReload(const char* familyName) const {
+    return registryLoaded_ && !registryDirty_.load(std::memory_order_acquire) && !fontReloadPending_ &&
+           !registry_.needsRefresh() && loadedRegistryRevision_ == registry_.revision() &&
+           manager_.hasResidentScalableFamily(familyName);
+  }
+
+  /// True when the selected scalable family is already resident. Reader code
+  /// uses this to keep the lightweight catalog while that family is active.
+  bool hasResidentScalableFamily(const char* familyName) const {
+    return manager_.hasResidentScalableFamily(familyName);
+  }
+  /// True when the active reader font is a TTF using black-and-white glyphs.
+  bool fontUsesMonochromeRaster(const GfxRenderer& renderer, int fontId, const char* familyName) const;
+  bool lastLoadHadIntegrityWarning() const { return manager_.lastLoadHadIntegrityWarning(); }
+
+  /// True when the named installed family is backed by TTF outlines.
+  bool isScalableFamily(const char* familyName);
+
+  /// Drop and reopen the active TTF family after its rendering profile changes.
+  /// Returns true when the named reader family was resident and invalidated.
+  bool reloadActiveScalableFamily(GfxRenderer& renderer, const char* familyName);
+  // Advances each time reloadActiveScalableFamily applies new render options, so
+  // a reader below an overlay can tell its laid-out text is stale.
+  uint32_t scalableRenderOptionsGeneration() const { return scalableRenderOptionsGeneration_; }
+
   /// Change the reader font size using the active SD family when one is selected.
   bool changeReaderFontSize(bool larger, FontSizeStepMode mode = FontSizeStepMode::Wrap);
 
@@ -76,6 +117,10 @@ class SdCardFontSystem {
 
   // Restore the saved reader font after a dictionary lookup and return its ID.
   int restoreReaderFont(GfxRenderer& renderer);
+
+  // Once the word picker is gone, retry a partial bitmap restore if it no
+  // longer matches the open chapter's layout. The normal heap limits still apply.
+  void retryReaderBitmapLayout(GfxRenderer& renderer, int layoutFontId);
 
   /// Access the registry (e.g. for settings UI to enumerate available fonts).
   const SdCardFontRegistry& registry() const { return registry_; }
@@ -97,15 +142,8 @@ class SdCardFontSystem {
   void refreshIfDirty() { ensureRegistry(); }
 
  private:
+  int restoreReaderFont(GfxRenderer& renderer, bool retryContentSizes);
   void persistSettingsChange() const;
-
-  // Load the active SD family at the built-in UI point sizes and register each
-  // as a size-matched CJK fallback for the corresponding UI font, so CJK book
-  // titles/list rows render at the same size as the surrounding Latin UI text.
-  // No-op when no SD family is loaded. Safe to call repeatedly (sizes already
-  // loaded are reused).
-  void setupUiFallbacks(GfxRenderer& renderer);
-  void setupUiFallbacksDirect(GfxRenderer& renderer, const char* familyName);
 
   SdCardFontRegistry registry_;
   SdCardFontManager manager_;
@@ -113,7 +151,9 @@ class SdCardFontSystem {
   bool registryLoaded_ = false;
   uint8_t loadedFontPointSize_ = 0;
   bool fontReloadPending_ = false;
+  bool contentSizesPending_ = false;
   uint32_t loadedRegistryRevision_ = 0;
+  uint32_t scalableRenderOptionsGeneration_ = 0;
   SettingsPersistenceCallback settingsPersistenceCallback_ = nullptr;
   void* settingsPersistenceContext_ = nullptr;
 };

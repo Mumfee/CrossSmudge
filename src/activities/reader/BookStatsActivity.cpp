@@ -3,9 +3,16 @@
 #include <I18n.h>
 
 #include "BookStatsView.h"
+#include "EpubReaderMenuModel.h"
+#include "FilenameFontSystem.h"
 #include "MappedInputManager.h"
+#include "activities/network/StatsUploadActivity.h"
+#include "activities/util/ConfirmationActivity.h"
 #include "components/TouchHeaderBackButton.h"
 #include "components/UITheme.h"
+#include "network/ReadingSyncUpload.h"
+#include "sync/BookSyncFile.h"
+#include "sync/SyncPending.h"
 #include "util/InputReleaseGuard.h"
 
 namespace {
@@ -20,7 +27,7 @@ void drawPageIndicators(const GfxRenderer& renderer, const int currentPage, cons
   const auto& metrics = UITheme::getInstance().getMetrics();
   const int totalDotWidth = totalPages * kDotSize + (totalPages - 1) * kDotSpacing;
   const int dotsStartX = (renderer.getScreenWidth() - totalDotWidth) / 2;
-  const int dotY = renderer.getScreenHeight() - metrics.buttonHintsHeight - metrics.verticalSpacing - 4;
+  const int dotY = renderer.getScreenHeight() - UITheme::getButtonHintsReserve(renderer) - metrics.verticalSpacing - 4;
   for (int pageIndex = 0; pageIndex < totalPages; ++pageIndex) {
     const int dotX = dotsStartX + pageIndex * (kDotSize + kDotSpacing);
     if (pageIndex == currentPage) {
@@ -42,6 +49,7 @@ BookStatsActivity::BookStatsActivity(GfxRenderer& renderer, MappedInputManager& 
       bookTitle(title),
       bookCachePath(bookCachePath),
       stats(stats),
+      savedCompleted(stats.isCompleted),
       globalStats(globalStats),
       returnToHomeOnExit(returnToHomeOnExit),
       progressPercent(progressPercent),
@@ -57,6 +65,7 @@ BookStatsActivity::BookStatsActivity(GfxRenderer& renderer, MappedInputManager& 
       bookTitle(title),
       bookCachePath(bookCachePath),
       stats(stats),
+      savedCompleted(stats.isCompleted),
       globalStats(globalStats),
       allDevicesStats(allDevicesStats),
       showAllDevicesStats(true),
@@ -71,13 +80,36 @@ void BookStatsActivity::refreshAllDevicesStats() {
   }
 }
 
+void BookStatsActivity::loadDailySummary() {
+  dailySummary = {};
+  if (!halClock.isAvailable()) {
+    return;
+  }
+  ReadingStatsDateTime now;
+  if (!getCurrentLocalDailyReadingDateTime(now)) {
+    LOG_DBG("BookStats", "No local date for daily reading time");
+    return;
+  }
+
+  dailySummary = DailyReadingStats::summarize(readingStatsDayIndex(now.date));
+}
+
 void BookStatsActivity::saveStats() {
   if (!didChangeStats || !hasEditableBook()) {
     return;
   }
 
-  stats.save(bookCachePath);
+  if (!stats.save(bookCachePath)) {
+    LOG_ERR("BookStats", "Could not save book stats");
+    return;
+  }
   globalStats.save();
+  if (!syncBookPath.empty()) {
+    SyncPending::mark(syncBookPath, SyncPending::STATS_BIT);
+    // The date editor can mark the book finished (or not) too.
+    if (stats.isCompleted != savedCompleted) BookSyncFile::onFinishedChanged(syncBookPath, stats.isCompleted);
+  }
+  savedCompleted = stats.isCompleted;
   refreshAllDevicesStats();
   didChangeStats = false;
 }
@@ -134,15 +166,9 @@ void BookStatsActivity::applyCompletedState(const bool completed) {
     return;
   }
 
-  stats.isCompleted = completed;
+  stats.setCompleted(completed);
   if (completed) {
     globalStats.completedBooks++;
-    if (!stats.finishedDateManual && !stats.finishedDate.isValid()) {
-      ReadingStatsDateTime now;
-      if (getCurrentLocalReadingStatsDateTime(now)) {
-        stats.finishedDate = now.date;
-      }
-    }
   } else if (globalStats.completedBooks > 0) {
     globalStats.completedBooks--;
   }
@@ -180,7 +206,7 @@ void BookStatsActivity::clearEditedDate(const bool finishedField) {
 }
 
 bool BookStatsActivity::shouldClearDateOnAdjust(const ReadingStatsDate& date, const bool finishedField,
-                                                const int fieldIndex, const int delta) const {
+                                                const int fieldIndex, const int delta) {
   if (!date.isValid()) {
     return false;
   }
@@ -269,10 +295,20 @@ void BookStatsActivity::adjustSelectedDateField(const int delta) {
 
 void BookStatsActivity::onEnter() {
   Activity::onEnter();
+  {
+    RenderLock lock(*this);
+    filenameFontSystem.refreshIfLoaded(renderer);
+  }
   ignoreInitialBackRelease = mappedInput.isPressed(MappedInputManager::Button::Back);
   ignoreInitialConfirmRelease = mappedInput.isPressed(MappedInputManager::Button::Confirm);
   ignoreInitialPowerRelease = mappedInput.isPressed(MappedInputManager::Button::Power);
-  if (bookCachePath.empty()) page = Page::ThisDevice;
+  if (bookCachePath.empty()) {
+    page = Page::ThisDevice;
+  } else if (estimatedReadingSpeed == 0) {
+    // The last measured EPUB estimate remains available after a cold wake.
+    estimatedReadingSpeed = stats.readingSpeed.wordsPerMinute();
+  }
+  loadDailySummary();
   previousOrientation = renderer.getOrientation();
   renderer.setOrientation(GfxRenderer::Orientation::Portrait);
   requestUpdate();
@@ -339,6 +375,40 @@ bool BookStatsActivity::selectEditFieldFromTouchTarget(const int touchTarget) {
   return true;
 }
 
+bool BookStatsActivity::canSyncReadingStats() const { return ReadingSyncUpload::canSyncReadingStats(); }
+
+void BookStatsActivity::startSyncReadingStats() {
+  // Ask here so Cancel returns to these stats instead of an already-closed reader.
+  auto confirm = makeUniqueNoThrow<ConfirmationActivity>(renderer, mappedInput, tr(STR_SYNC_READING_STATS),
+                                                         tr(STR_SYNC_READING_STATS_CONFIRM), true);
+  if (!confirm) {
+    LOG_ERR("BookStats", "Cannot allocate Sync Reading Stats confirmation");
+    return;
+  }
+  startActivityForResult(std::move(confirm), [this](const ActivityResult& result) {
+    if (result.isCancelled) {
+      requestUpdate();
+      return;
+    }
+    auto sync = makeUniqueNoThrow<StatsUploadActivity>(renderer, mappedInput, std::string{},
+                                                       StatsUploadActivity::Scope::ReadingStats, true);
+    if (!sync) {
+      LOG_ERR("BookStats", "Cannot allocate Sync Reading Stats activity");
+      requestUpdate();
+      return;
+    }
+    // Only a reader underneath is a screen to come back to; Home is the default anyway.
+    if (activityManager.isReaderActivity())
+      sync->setReturnToBook(activityManager.getCurrentBookPath(),
+                            static_cast<uint8_t>(EpubReaderMenuAction::READING_STATS));
+    saveStats();
+    // Close normally first: the parent (often the reader) imports these stats
+    // edits in its result handler before the sync replaces the stack.
+    activityManager.replaceAfterReturn(std::move(sync));
+    finish();
+  });
+}
+
 void BookStatsActivity::loop() {
   if (InputReleaseGuard::consumeInitialRelease(mappedInput, MappedInputManager::Button::Back,
                                                ignoreInitialBackRelease) ||
@@ -357,6 +427,14 @@ void BookStatsActivity::loop() {
     }
     return;
   }
+  int syncTarget = -1;
+  const bool syncPage = usesNoRtcSingleScreenLayout() || page == Page::ThisDevice;
+  if (syncPage && canSyncReadingStats() && mappedInput.wasItemTapped(syncTarget) &&
+      syncTarget == BookStatsTouchTarget::SyncAll) {
+    startSyncReadingStats();
+    return;
+  }
+
   if (usesNoRtcSingleScreenLayout()) {
     if (mappedInput.wasReleased(MappedInputManager::Button::Back)) {
       mappedInput.suppressNextBackRelease();
@@ -365,6 +443,10 @@ void BookStatsActivity::loop() {
     }
     if (mappedInput.wasReleased(MappedInputManager::Button::Confirm)) {
       mappedInput.suppressNextConfirmRelease();
+      if (canSyncReadingStats()) {
+        startSyncReadingStats();
+        return;
+      }
       exitStatsActivity();
       return;
     }
@@ -437,6 +519,10 @@ void BookStatsActivity::loop() {
       beginDateEditing();
       return;
     }
+    if (page == Page::ThisDevice && canSyncReadingStats()) {
+      startSyncReadingStats();
+      return;
+    }
     exitStatsActivity();
     return;
   }
@@ -484,7 +570,8 @@ void BookStatsActivity::render(RenderLock&&) {
   if (usesNoRtcSingleScreenLayout()) {
     renderNoRtcCombinedStatsPage(renderer, &mappedInput, bookTitle, stats, progressPercent, hasEstimatedTimeLeft,
                                  estimatedTimeLeftSeconds, globalStats,
-                                 showAllDevicesStats ? &allDevicesStats : nullptr, true);
+                                 showAllDevicesStats ? &allDevicesStats : nullptr, true, canSyncReadingStats(),
+                                 estimatedReadingSpeed);
     renderer.displayBuffer();
     return;
   }
@@ -492,11 +579,11 @@ void BookStatsActivity::render(RenderLock&&) {
   switch (page) {
     case Page::PerBook:
       renderPerBookStatsPage(renderer, &mappedInput, bookTitle, stats, progressPercent, hasEstimatedTimeLeft,
-                             estimatedTimeLeftSeconds, true, hasEditableBook(), true);
+                             estimatedTimeLeftSeconds, true, hasEditableBook(), true, estimatedReadingSpeed);
       break;
     case Page::ThisDevice:
       renderGlobalStatsPage(renderer, &mappedInput, tr(STR_STATS_THIS_DEVICE_SCREEN), globalStats, true,
-                            showAllDevicesStats);
+                            showAllDevicesStats, &dailySummary, canSyncReadingStats());
       break;
     case Page::AllDevices:
       renderGlobalStatsPage(renderer, &mappedInput, tr(STR_STATS_ALL_DEVICES_SCREEN), allDevicesStats, true, false);

@@ -151,3 +151,175 @@ h1 {
     font-size: 0.9em;
   }
 }
+
+.web-dialog {
+  width: min(420px, calc(100vw - 32px));
+  max-width: none;
+  padding: 24px;
+  border: 1px solid var(--border-color);
+  border-radius: 12px;
+  background: var(--card-bg);
+  color: var(--font-color);
+}
+
+.web-dialog::backdrop {
+  background: rgb(0 0 0 / 50%);
+  backdrop-filter: blur(8px);
+}
+
+.web-dialog h2 {
+  margin: 0 0 12px;
+  color: var(--title-color);
+  font-size: 1.2em;
+}
+
+.web-dialog p {
+  margin: 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.web-dialog-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: 20px;
+}
+
+.web-dialog-actions button {
+  min-width: 72px;
+  padding: 8px 14px;
+  border: 0;
+  border-radius: 6px;
+  background: var(--accent-color);
+  color: white;
+  cursor: pointer;
+}
+
+.web-dialog-actions button:hover {
+  background: var(--accent-hover-color);
+}
+
+.web-dialog-actions #webDialogCancel {
+  background: var(--card-bg);
+  color: var(--font-color);
+  border: 1px solid var(--border-color);
+}
+
+
+.web-dialog { box-sizing: border-box; }
+.web-dialog button[hidden] { display: none; }
+#webToast { display: none; position: fixed; bottom: 24px; left: 50%; transform: translateX(-50%); max-width: calc(100vw - 48px); padding: 12px 20px; border-radius: var(--radius-sm); background: var(--accent-color); color: white; z-index: 10001; }
+#webToast.error { background: var(--danger-color); }
+@media (max-width: 600px) { .web-dialog-actions { flex-direction: column-reverse; } }
+
+/* Own chevron: the native arrow sits flush against the border once the select is styled. */
+select:not([multiple]):not([size])  {
+  appearance: none;
+  -webkit-appearance: none;
+  padding-right: 36px;
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none' stroke='%238a8f98' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M4 6l4 4 4-4'/%3E%3C/svg%3E");
+  background-repeat: no-repeat;
+  background-position: right 12px center;
+  background-size: 14px;
+}
+
+/* Form controls used by Settings and browser plugins. */
+.setting-row {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  padding: 10px 0;
+  border-bottom: 1px solid var(--border-color);
+}
+.setting-row:last-child {
+  border-bottom: none;
+}
+.setting-name {
+  font-weight: 500;
+  color: var(--label-color);
+  flex: 1;
+  min-width: 0;
+  padding-right: 12px;
+}
+.setting-control {
+  flex-shrink: 0;
+}
+.setting-control select,
+.setting-control input[type="number"],
+.setting-control input[type="text"],
+.setting-control input[type="password"] {
+  padding: 8px 12px;
+  border: 1px solid var(--border-color);
+  border-radius: var(--radius-sm);
+  font-size: 0.95em;
+  background: var(--card-bg);
+  color: var(--font-color);
+  transition: border-color 0.15s, box-shadow 0.15s;
+}
+.setting-control select:focus,
+.setting-control input:focus {
+  outline: none;
+  border-color: var(--accent-color);
+  box-shadow: 0 0 0 3px var(--accent-soft);
+}
+.setting-control select {
+  min-width: 160px;
+}
+.setting-control input[type="text"],
+.setting-control input[type="password"] {
+  width: 220px;
+}
+.setting-control input[type="number"] {
+  width: 80px;
+}
+
+/* Toggle switch */
+:where(.setting-control, #plugin-container) .toggle-switch {
+  display: inline-block;
+  position: relative;
+  width: 48px;
+  height: 26px;
+}
+:where(.setting-control, #plugin-container) .toggle-switch input {
+  opacity: 0;
+  width: 0;
+  height: 0;
+}
+:where(.setting-control, #plugin-container) .toggle-slider {
+  position: absolute;
+  cursor: pointer;
+  top: 0; left: 0; right: 0; bottom: 0;
+  background-color: var(--toggle-bg);
+  border-radius: 26px;
+  transition: 0.3s;
+}
+:where(.setting-control, #plugin-container) .toggle-slider:before {
+  position: absolute;
+  content: "";
+  height: 20px;
+  width: 20px;
+  left: 3px;
+  bottom: 3px;
+  background-color: white;
+  border-radius: 50%;
+  transition: 0.3s;
+}
+:where(.setting-control, #plugin-container) .toggle-switch input:checked + .toggle-slider {
+  background-color: var(--accent-color);
+}
+:where(.setting-control, #plugin-container) .toggle-switch input:checked + .toggle-slider:before {
+  transform: translateX(22px);
+}
+@media (max-width: 600px) {
+  .setting-row {
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+  .setting-control select,
+  .setting-control input[type="text"],
+  .setting-control input[type="password"] {
+    min-width: 0;
+    width: unset;
+  }
+}

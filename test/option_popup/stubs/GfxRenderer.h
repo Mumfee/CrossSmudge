@@ -1,5 +1,6 @@
 #pragma once
 
+#include <array>
 #include <string>
 #include <vector>
 
@@ -7,6 +8,7 @@
 
 class GfxRenderer {
  public:
+  std::array<int, 4> insets{};
   int getScreenWidth() const { return 800; }
   int getScreenHeight() const { return 480; }
   int getLineHeight(int) const { return 20; }
@@ -19,4 +21,12 @@ class GfxRenderer {
     return {text};
   }
   void displayBuffer() const {}
+  void drawLine(int, int, int, int) const { ++drawnLines; }
+  void fillPolygon(const int*, const int*, int, bool) const { ++drawnTriangles; }
+  int lineCount() const { return drawnLines; }
+  int triangleCount() const { return drawnTriangles; }
+
+ private:
+  mutable int drawnLines = 0;
+  mutable int drawnTriangles = 0;
 };

@@ -33,13 +33,16 @@ jobs:
 
       - name: Resolve release version
         id: version
+        env:
+          REQUESTED_VERSION: ${{ inputs.version }}
         run: |
           if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-            VERSION="${{ inputs.version }}"
+            VERSION="$REQUESTED_VERSION"
           else
             VERSION="${GITHUB_REF_NAME#v}"
           fi
           VERSION="${VERSION#v}"
+          [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(\.[0-9]+)?$ ]]
           echo "release_version=$VERSION" >> "$GITHUB_OUTPUT"
 
   build-release:
@@ -57,58 +60,99 @@ jobs:
             firmware: firmware-x4-pro
           - environment: x4-classic
             firmware: firmware-x4-classic
+          - environment: picco
+            firmware: firmware-picco
+          - environment: eego_a4
+            firmware: firmware-eego_a4
     steps:
       - uses: actions/checkout@v6
         with:
           submodules: recursive
 
-      - uses: actions/setup-python@v6
+      - uses: $/.github/actions/setup-platformio
         with:
-          python-version: "3.14"
-
-      - name: Install uv
-        uses: astral-sh/setup-uv@v7
-        with:
-          version: "latest"
-          enable-cache: true
-
-      - name: Cache PlatformIO packages
-        uses: actions/cache@v4
-        with:
-          # Do not cache PlatformIO's Python virtual environment. It is tied to
-          # the runner's Python and can become invalid when restored elsewhere.
-          path: |
-            ~/.platformio/packages
-            ~/.platformio/platforms
-          key: ${{ runner.os }}-platformio-py3.14-core6.1.19-${{ hashFiles('platformio.ini', 'platformio.local.example.ini') }}
-
-      - name: Install PlatformIO Core
-        run: uv pip install --system -U https://github.com/pioarduino/platformio-core/archive/refs/tags/v6.1.19.zip
+          cache-scope: ${{ matrix.environment }}
+          cache-packages: 'false'
 
       - name: Configure release version
         env:
           RELEASE_VERSION: ${{ needs.prepare-release.outputs.release_version }}
         run: |
-          sed -i "/^\[crosssmudge\]$/,/^\[/s/^version = .*/version = $RELEASE_VERSION/" platformio.ini
-          sed -i "/^\[crossink\]$/,/^\[/s/^version = .*/version = $RELEASE_VERSION/" platformio.ini
+          [[ "$RELEASE_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(\.[0-9]+)?$ ]]
+          printf '[crosssmudge]\nversion = %s\n\n[crossink]\nversion = %s\n' "$RELEASE_VERSION" "$RELEASE_VERSION" > platformio.local.ini
 
       - name: Build CrossSmudge
         env:
           CROSSSMUDGE_RELEASE_VERSION: ${{ needs.prepare-release.outputs.release_version }}
           CROSSINK_RELEASE_VERSION: ${{ needs.prepare-release.outputs.release_version }}
+          CROSSINK_ASSET_BASE_URL: ${{ vars.CROSSINK_ASSET_BASE_URL }}
+          CROSSINK_FONT_BASE_URL: ${{ vars.CROSSINK_FONT_BASE_URL }}
         run: pio run -j1 -e ${{ matrix.environment }}
+
+      - name: Verify firmware and record build provenance
+        env:
+          BUILD_ENV: ${{ matrix.environment }}
+          FIRMWARE: ${{ matrix.firmware }}
+          RELEASE_VERSION: ${{ needs.prepare-release.outputs.release_version }}
+          SOURCE_COMMIT: ${{ github.sha }}
+          CROSSINK_ASSET_BASE_URL: ${{ vars.CROSSINK_ASSET_BASE_URL }}
+          CROSSINK_FONT_BASE_URL: ${{ vars.CROSSINK_FONT_BASE_URL }}
+          CROSSINK_RELEASE_VERSION: ${{ needs.prepare-release.outputs.release_version }}
+        run: |
+          build=".pio/build/$BUILD_ENV"
+          python3 scripts/verify_release_firmware.py record \
+            --source "$SOURCE_COMMIT" --environment "$BUILD_ENV" \
+            --binary "$build/$FIRMWARE-v$RELEASE_VERSION.bin" \
+            --elf "$build/firmware.elf" --partitions "$build/partitions.bin" \
+            --bootloader "$build/bootloader.bin"
 
       - name: Upload firmware artifact
         uses: actions/upload-artifact@v7
         with:
           name: release-firmware-${{ matrix.environment }}
-          path: .pio/build/${{ matrix.environment }}/${{ matrix.firmware }}-v${{ needs.prepare-release.outputs.release_version }}.bin
+          path: |
+            .pio/build/${{ matrix.environment }}/${{ matrix.firmware }}-v${{ needs.prepare-release.outputs.release_version }}.bin
+            .pio/build/${{ matrix.environment }}/${{ matrix.firmware }}-v${{ needs.prepare-release.outputs.release_version }}.bin.provenance.json
           if-no-files-found: error
+
+      - name: Upload matching firmware symbols
+        uses: actions/upload-artifact@v7
+        with:
+          name: release-symbols-${{ matrix.environment }}
+          path: |
+            .pio/build/${{ matrix.environment }}/firmware.elf
+            .pio/build/${{ matrix.environment }}/firmware.map
+            .pio/build/${{ matrix.environment }}/bootloader.bin
+            .pio/build/${{ matrix.environment }}/partitions.bin
+          if-no-files-found: error
+
+  prepare-language-assets:
+    needs:
+      - prepare-release
+      - build-release
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      RELEASE_TAG: v${{ needs.prepare-release.outputs.release_version }}
+      SOURCE_COMMIT: ${{ github.sha }}
+      GH_TOKEN: ${{ secrets.RELEASE_PAT }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      # Run on the release tag so the language-assets environment retains its
+      # existing tag/branch deployment restrictions, including for main builds.
+      - name: Prepare and wait for release downloads
+        run: python3 scripts/prepare_release_downloads.py --tag "$RELEASE_TAG" --source-commit "$SOURCE_COMMIT"
 
   publish-release:
     needs:
       - prepare-release
       - build-release
+      - prepare-language-assets
     runs-on: ubuntu-latest
     env:
       RELEASE_VERSION: ${{ needs.prepare-release.outputs.release_version }}
@@ -129,6 +173,13 @@ jobs:
           merge-multiple: true
           path: release-firmware
 
+      - name: Reverify downloaded firmware before publishing
+        env:
+          SOURCE_COMMIT: ${{ github.sha }}
+        run: |
+          python3 scripts/verify_release_firmware.py verify \
+            --source "$SOURCE_COMMIT" --directory release-firmware --suffix "v$RELEASE_VERSION"
+
       - name: Generate release catalog
         run: |
           python3 scripts/generate_release_catalog.py \
@@ -138,9 +189,19 @@ jobs:
             --firmware "release-firmware/firmware-sticky-v${{ env.RELEASE_VERSION }}.bin" \
             --firmware "release-firmware/firmware-x4-pro-v${{ env.RELEASE_VERSION }}.bin" \
             --firmware "release-firmware/firmware-x4-classic-v${{ env.RELEASE_VERSION }}.bin" \
+            --firmware "release-firmware/firmware-picco-v${{ env.RELEASE_VERSION }}.bin" \
+            --firmware "release-firmware/firmware-eego_a4-v${{ env.RELEASE_VERSION }}.bin" \
             --output ".pio/build/catalog"
 
-      - name: Publish catalog to GitHub Pages source
+      - name: Package SD language files and editor template
+        run: |
+          python3 scripts/package_languages.py \
+            --version "${{ env.RELEASE_VERSION }}" \
+            --source-commit "${{ github.sha }}" --status release-build \
+            --output "release-firmware/crossink-languages-${{ env.RELEASE_VERSION }}.zip" \
+            --template-output-dir "release-firmware/language-template"
+
+      - name: Publish catalog and language template to GitHub Pages source
         env:
           DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
           CROSSSMUDGE_SIGNING_SSH_KEY: ${{ secrets.CROSSSMUDGE_SIGNING_SSH_KEY }}
@@ -161,14 +222,17 @@ jobs:
           git config user.signingkey "$HOME/.ssh/crosssmudge_actions_signing.pub"
 
           git fetch origin "$DEFAULT_BRANCH"
-          git worktree add ../crosssmudge-pages "origin/$DEFAULT_BRANCH"
-          cp ".pio/build/catalog" "../crosssmudge-pages/docs/catalog"
-          cd ../crosssmudge-pages
-          if git diff --quiet -- docs/catalog; then
-            echo "docs/catalog is already current"
+          git worktree add ../crossink-pages "origin/$DEFAULT_BRANCH"
+          cp ".pio/build/catalog" "../crossink-pages/docs/catalog"
+          mkdir -p "../crossink-pages/docs/languages/template"
+          # Additive immutable translation paths keep older editor snapshots usable.
+          cp -R release-firmware/language-template/. "../crossink-pages/docs/languages/template/"
+          cd ../crossink-pages
+          if git diff --quiet -- docs/catalog docs/languages/template && [ -z "$(git ls-files --others --exclude-standard docs/languages/template)" ]; then
+            echo "Catalog and language template are already current"
             exit 0
           fi
-          git add docs/catalog
+          git add docs/catalog docs/languages/template
           git commit -S -m "Update release manifests for v${RELEASE_VERSION}"
           git push origin "HEAD:$DEFAULT_BRANCH"
 
@@ -181,7 +245,12 @@ jobs:
           target_commitish: ${{ github.sha }}
           draft: false
           files: |
+            release-firmware/crossink-languages-${{ env.RELEASE_VERSION }}.zip
+            release-firmware/language-template/english_template.yaml
+            release-firmware/language-template/language-template.json
             release-firmware/firmware-x3-x4-v${{ env.RELEASE_VERSION }}.bin
             release-firmware/firmware-sticky-v${{ env.RELEASE_VERSION }}.bin
             release-firmware/firmware-x4-pro-v${{ env.RELEASE_VERSION }}.bin
             release-firmware/firmware-x4-classic-v${{ env.RELEASE_VERSION }}.bin
+            release-firmware/firmware-picco-v${{ env.RELEASE_VERSION }}.bin
+            release-firmware/firmware-eego_a4-v${{ env.RELEASE_VERSION }}.bin

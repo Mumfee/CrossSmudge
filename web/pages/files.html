@@ -34,10 +34,10 @@
   </div>
 </div>
 <!-- Upload Modal -->
-<div class="modal-overlay" id="uploadModal">
+<dialog class="modal-overlay" id="uploadModal" aria-labelledby="uploadModalTitle">
   <div class="modal">
-    <button class="modal-close" id="uploadModalClose" onclick="closeUploadModal()">&times;</button>
-    <h3>📤 Upload file</h3>
+    <button class="modal-close" aria-label="Close Dialog" id="uploadModalClose" onclick="closeUploadModal()">&times;</button>
+    <h3 id="uploadModalTitle">📤 Upload File</h3>
     <div class="upload-form">
       <p class="file-info">Select a file to upload to <strong id="uploadPathDisplay"></strong></p>
       <div class="drop-zone" id="dropZone">
@@ -109,36 +109,48 @@
                 </label>
               </div>
             </div>
+            <div class="advanced-setting-row">
+              <div class="setting-label">
+                <div class="setting-title">Remove Embedded Fonts</div>
+                <div class="setting-desc">Use the reader's selected font</div>
+              </div>
+              <div class="setting-controls">
+                <label class="toggle-switch">
+                  <input type="checkbox" id="removeEmbeddedFontsToggle" aria-label="Remove Embedded Fonts" onchange="setRemoveEmbeddedFonts(this.checked)" checked />
+                  <span class="toggle-slider"></span>
+                </label>
+              </div>
+            </div>
             <!-- JPEG Quality -->
             <div class="advanced-setting-row quality-row">
               <div class="setting-title">📦 JPEG Quality</div>
               <div class="quality-presets">
-                <button class="quality-preset" data-value="30" onclick="setQualityPreset(30)" title="Minimum quality">
+                <button class="quality-preset" data-value="30" onclick="setQualityPreset(30)" title="Minimum Quality">
                   30%
                 </button>
-                <button class="quality-preset" data-value="45" onclick="setQualityPreset(45)" title="Low quality">
+                <button class="quality-preset" data-value="45" onclick="setQualityPreset(45)" title="Low Quality">
                   45%
                 </button>
                 <button
                   class="quality-preset"
                   data-value="60"
                   onclick="setQualityPreset(60)"
-                  title="Medium-low quality"
+                  title="Medium-Low Quality"
                 >
                   60%
                 </button>
-                <button class="quality-preset" data-value="75" onclick="setQualityPreset(75)" title="Medium quality">
+                <button class="quality-preset" data-value="75" onclick="setQualityPreset(75)" title="Medium Quality">
                   75%
                 </button>
                 <button
                   class="quality-preset active"
                   data-value="85"
                   onclick="setQualityPreset(85)"
-                  title="High quality"
+                  title="High Quality"
                 >
                   85%
                 </button>
-                <button class="quality-preset" data-value="95" onclick="setQualityPreset(95)" title="Maximum quality">
+                <button class="quality-preset" data-value="95" onclick="setQualityPreset(95)" title="Maximum Quality">
                   95%
                 </button>
               </div>
@@ -206,7 +218,7 @@
             <!-- Conversion Log Export -->
             <div class="advanced-setting-row">
               <div class="setting-label">
-                <div class="setting-title">📥 Auto-download Log</div>
+                <div class="setting-title">📥 Auto-Download Log</div>
                 <div class="setting-desc">Export detailed log with statistics</div>
               </div>
               <div class="setting-controls">
@@ -296,13 +308,13 @@
       </div>
     </div>
   </div>
-</div>
+</dialog>
 
 <!-- New Folder Modal -->
-<div class="modal-overlay" id="folderModal">
+<dialog class="modal-overlay" id="folderModal" aria-labelledby="folderModalTitle">
   <div class="modal">
-    <button class="modal-close" onclick="closeFolderModal()">&times;</button>
-    <h3>📁 New Folder</h3>
+    <button class="modal-close" aria-label="Close Dialog" onclick="closeFolderModal()">&times;</button>
+    <h3 id="folderModalTitle">📁 New Folder</h3>
     <div class="folder-form">
       <p class="file-info">Create a new folder in <strong id="folderPathDisplay"></strong></p>
       <input
@@ -316,13 +328,13 @@
       <button class="delete-btn-cancel" onclick="closeFolderModal()">Cancel</button>
     </div>
   </div>
-</div>
+</dialog>
 
 <!-- Delete Confirmation Modal -->
-<div class="modal-overlay" id="deleteModal">
+<dialog class="modal-overlay" id="deleteModal" aria-labelledby="deleteModalTitle">
   <div class="modal">
-    <button class="modal-close" onclick="closeDeleteModal()">&times;</button>
-    <h3>🗑️ Delete Item(s)</h3>
+    <button class="modal-close" aria-label="Close Dialog" onclick="closeDeleteModal()">&times;</button>
+    <h3 id="deleteModalTitle">🗑️ Delete Item(s)</h3>
     <div class="folder-form">
       <p class="delete-warning">⚠️ This action cannot be undone. Folders and everything inside them will be deleted.</p>
       <p class="file-info">Are you sure you want to delete the following item(s)?</p>
@@ -331,13 +343,13 @@
       <button class="delete-btn-cancel" onclick="closeDeleteModal()">Cancel</button>
     </div>
   </div>
-</div>
+</dialog>
 
 <!-- Rename Modal -->
-<div class="modal-overlay" id="renameModal">
+<dialog class="modal-overlay" id="renameModal" aria-labelledby="renameModalTitle">
   <div class="modal">
-    <button class="modal-close" onclick="closeRenameModal()">&times;</button>
-    <h3>✏️ Rename File</h3>
+    <button class="modal-close" aria-label="Close Dialog" onclick="closeRenameModal()">&times;</button>
+    <h3 id="renameModalTitle">✏️ Rename File</h3>
     <div class="folder-form">
       <p class="file-info">Renaming <strong id="renameItemName"></strong></p>
       <input type="text" id="renameNewName" class="folder-input" placeholder="New file name..." />
@@ -346,13 +358,13 @@
       <button class="delete-btn-cancel" onclick="closeRenameModal()">Cancel</button>
     </div>
   </div>
-</div>
+</dialog>
 
 <!-- Move Modal -->
-<div class="modal-overlay" id="moveModal">
+<dialog class="modal-overlay" id="moveModal" aria-labelledby="moveModalTitle">
   <div class="modal">
-    <button class="modal-close" onclick="closeMoveModal()">&times;</button>
-    <h3>📂 Move File</h3>
+    <button class="modal-close" aria-label="Close Dialog" onclick="closeMoveModal()">&times;</button>
+    <h3 id="moveModalTitle">📂 Move File</h3>
     <div class="folder-form">
       <p class="file-info">Moving <strong id="moveItemName"></strong></p>
       <input
@@ -368,21 +380,27 @@
       <button class="delete-btn-cancel" onclick="closeMoveModal()">Cancel</button>
     </div>
   </div>
-</div>
+</dialog>
 
 <!-- Image Preview Modal -->
-<div class="modal-overlay" id="imagePreviewModal">
+<dialog class="modal-overlay" id="imagePreviewModal" aria-labelledby="imagePreviewModalTitle">
   <div class="modal image-preview-mode">
-    <button class="modal-close" onclick="closeImagePreview()">&times;</button>
-    <h3>🖼️ Preview</h3>
+    <button class="modal-close" aria-label="Close Dialog" onclick="closeImagePreview()">&times;</button>
+    <h3 id="imagePreviewModalTitle">🖼️ Preview</h3>
     <div class="folder-form">
-      <p class="file-info"><strong id="imagePreviewName"></strong></p>
+      <p class="file-info"><strong id="imagePreviewName"></strong><br /><span id="imagePreviewMeta"></span></p>
       <div class="image-preview-stage">
         <img id="imagePreviewImg" alt="" />
       </div>
-      <a id="imagePreviewDownload" class="move-btn-confirm" rel="noopener noreferrer" target="_blank" href="#"
-        >Download</a
-      >
+      <div class="image-preview-actions" id="imagePreviewNav">
+        <button class="delete-btn-cancel" onclick="stepImagePreview(-1)" title="Previous Image">&lsaquo;</button>
+        <a id="imagePreviewDownload" class="move-btn-confirm" rel="noopener noreferrer" target="_blank" href="#"
+          >Download</a
+        >
+        <button class="delete-btn-cancel" onclick="stepImagePreview(1)" title="Next Image">&rsaquo;</button>
+      </div>
     </div>
   </div>
-</div>
+</dialog>
+
+<div id="plugin-container"></div>
