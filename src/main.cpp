@@ -1,6 +1,7 @@
 #include <Arduino.h>
 #include <BoardConfig.h>
 #include <CrossInkHalFrontlight.h>
+#include <FilePublication.h>
 #include <FontCacheManager.h>
 #include <FontDecompressor.h>
 #include <FreeInkUIGfxRenderer.h>
@@ -11,13 +12,22 @@
 #include <HalDisplay.h>
 #include <HalGPIO.h>
 #include <HalPowerManager.h>
+#include <HalScreenCalibration.h>
 #include <HalStorage.h>
 #include <HalSystem.h>
 #include <HalTiltSensor.h>
 #include <I18n.h>
+#include <LibraryBuilder.h>
+#include <LibraryScanSleepToken.h>
 #include <Logging.h>
 #include <Memory.h>
 #include <SPI.h>
+#include <TrustedTime.h>
+
+#include <cstdlib>
+
+#include "sync/ProgressBookIterator.h"
+#include "util/PluginEvents.h"
 #if !defined(SIMULATOR) && !FREEINK_MCU_C3
 #include <XteinkDetect.h>
 #endif
@@ -25,6 +35,11 @@
 #include <uzlib.h>
 
 #include "AppCapabilities.h"
+#if FREEINK_DEVICE_PICCO
+#include "util/SlideSwitchToggle.h"
+#endif
+#include "DeviceCapabilities.h"
+#include "util/UsbSleepWakeToken.h"
 
 #ifdef SIMULATOR
 using esp_reset_reason_t = int;
@@ -81,7 +96,10 @@ inline esp_sleep_wakeup_cause_t esp_sleep_get_wakeup_cause() { return ESP_SLEEP_
 #include "AppVersion.h"
 #include "CrossPointSettings.h"
 #include "CrossPointState.h"
+#include "DeviceCapabilities.h"
+#include "FilenameFontSystem.h"
 #include "GlobalActions.h"
+#include "HyphenationPackStore.h"
 #include "KOReaderCredentialStore.h"
 #include "MappedInputManager.h"
 #include "OpdsServerStore.h"
@@ -90,11 +108,14 @@ inline esp_sleep_wakeup_cause_t esp_sleep_get_wakeup_cause() { return ESP_SLEEP_
 #include "SilentRestart.h"
 #include "activities/Activity.h"
 #include "activities/ActivityManager.h"
+#include "activities/boot_sleep/ChargingBookPreparation.h"
 #include "activities/boot_sleep/ImageFolderIndex.h"
 #include "activities/home/BookActions.h"
 #include "activities/reader/KOReaderSyncActivity.h"
+#include "activities/reader/ReaderUtils.h"
 #include "activities/reader/ReadingStatsUtils.h"
 #include "activities/reader/StatsBackup.h"
+#include "activities/settings/AssetDownloadActivity.h"
 #include "activities/settings/FontDownloadActivity.h"
 #include "activities/settings/KOReaderAuthActivity.h"
 #include "activities/settings/KOReaderSettingsActivity.h"
@@ -104,13 +125,20 @@ inline esp_sleep_wakeup_cause_t esp_sleep_get_wakeup_cause() { return ESP_SLEEP_
 #include "components/icons/tablerFilledIcons.h"
 #include "fontIds.h"
 #include "network/UsbSerialFileTransfer.h"
+#ifndef SIMULATOR
+#include "WifiCredentialStore.h"
+#include "network/SleepBookSync.h"
+#include "network/WifiUtils.h"
+#endif
+#include "platform/PendingFirmwareBoot.h"
+#include "platform/UsbSerialJtagHandoff.h"
+#include "util/PluginBundle.h"
 #ifdef SIMULATOR
 #include <SimulatorLifecycle.h>
 
 #include "simulator/SimulatorHomeKeyInput.h"
 #include "simulator/SimulatorSmokeTest.h"
 #endif
-#include "images/LoadingIcon.h"
 #include "util/BatteryDiagnosticLog.h"
 #include "util/ButtonNavigator.h"
 #include "util/ButtonShortcutController.h"
@@ -176,6 +204,7 @@ static void logBootHeap(const char* stage) {
 }
 
 // Fonts
+#if !CROSSINK_SCALABLE_FONTS
 EpdFont lexenddeca10RegularFont(&lexenddeca_10_regular);
 EpdFont lexenddeca10BoldFont(&lexenddeca_10_bold);
 EpdFont lexenddeca10ItalicFont(&lexenddeca_10_italic);
@@ -221,6 +250,7 @@ EpdFont bitter16ItalicFont(&bitter_16_italic);
 EpdFont bitter16BoldItalicFont(&bitter_16_bolditalic);
 EpdFontFamily bitter16FontFamily(&bitter16RegularFont, &bitter16BoldFont, &bitter16ItalicFont, &bitter16BoldItalicFont);
 
+#endif
 EpdFont smallFont(&inter_8_regular);
 EpdFontFamily smallFontFamily(&smallFont);
 
@@ -330,6 +360,10 @@ void logMemoryStats(const char* phase) {
 #endif
 }
 
+// Retain only a successfully reconciled Library across real deep-sleep wakes.
+// Consume the pair on every boot, including resets that preserve RTC memory.
+RTC_NOINIT_ATTR library::ScanSleepToken libraryScanSleepToken;
+
 // Definitions for SilentRestart.h. RTC_NOINIT survives ESP.restart() but not power loss.
 RTC_NOINIT_ATTR uint32_t silentRebootMagic;
 RTC_NOINIT_ATTR uint32_t silentRebootTarget;
@@ -338,14 +372,20 @@ RTC_NOINIT_ATTR uint32_t silentReaderPageBuildMagic;
 RTC_NOINIT_ATTR uint32_t silentReaderPageBuildBookHash;
 RTC_NOINIT_ATTR uint32_t silentReaderPageBuildPackedTarget;
 RTC_NOINIT_ATTR uint32_t silentReaderPageBuildFlags;
+RTC_NOINIT_ATTR UsbSleepWakeToken usbSleepWakeToken;
+#if FREEINK_DEVICE_PICCO
+static SlideSwitchToggle piccoSlideSwitch;
+#endif
 constexpr uint32_t SILENT_REBOOT_MAGIC = 0xC1EAB007;
 constexpr uint32_t SILENT_REBOOT_TARGET_HOME = 0;
 constexpr uint32_t SILENT_REBOOT_TARGET_READER = 1;
+// Common restart flags share the target word so destination payloads stay intact.
+constexpr uint32_t SILENT_REBOOT_FRONTLIGHT_VALID = 1U << 31;
+constexpr uint32_t SILENT_REBOOT_FRONTLIGHT_ON = 1U << 30;
 constexpr uint32_t SILENT_REBOOT_READER_CLEAN_IMAGE_BASE = 1U << 0;
 constexpr uint32_t SILENT_READER_PAGE_BUILD_MAGIC = 0xC1EAB017;
 constexpr uint32_t SILENT_READER_PAGE_BUILD_AUTO_TURN = 1U << 0;
 constexpr uint32_t NETWORK_RENDER_TASK_STACK_BYTES = 8192;
-constexpr uint32_t READER_RENDER_TASK_STACK_BYTES = 16384;
 
 // How the device is coming back to life, resolved once at boot. Both resume
 // flows suppress the splash and leave the panel holding its pre-boot frame; a
@@ -356,15 +396,74 @@ using BootResume = SleepWakePolicy::Resume;
 // the current activity. WiFi activities call silentRestart() in onExit() to
 // clear heap fragmentation on the way out, but deep sleep is a full chip reset
 // on wake and already clears the heap, so rebooting here would just power the
-// device back up against the user's sleep gesture. Never cleared:
-// startDeepSleep() does not return, so a set latch only ends at the wakeup reset.
+// device back up against the user's sleep gesture. Cleared only if a failed
+// storage shutdown cancels sleep before peripheral power is cut.
 static bool deepSleepInProgress = false;
 
-static void restartWithSilentToken() {
+static void clearSilentRestartReaderPageBuild();
+static std::atomic<bool> storageTransitionAborted{false};
+
+static void queueStorageSaveAlert() {
+  LOG_ERR("MAIN", "SD save failed; automatic storage transition cancelled");
+  snprintf(APP_STATE.pendingAlertTitle, sizeof(APP_STATE.pendingAlertTitle), "%s", tr(STR_SD_CARD));
+  snprintf(APP_STATE.pendingAlertBody, sizeof(APP_STATE.pendingAlertBody), "%s\n%s", tr(STR_ERROR_GENERAL_FAILURE),
+           tr(STR_CHECK_SERIAL_OUTPUT));
+  APP_STATE.pendingAlertGoHomeOnBack.store(false, std::memory_order_relaxed);
+  APP_STATE.hasPendingAlert.store(true, std::memory_order_release);
+  storageTransitionAborted.store(true, std::memory_order_relaxed);
+}
+
+static bool syncStorageBeforeTransition() {
+#ifdef SIMULATOR
+  // The simulator uses its own POSIX HAL, without the SDK volume API. Keep a
+  // fault-injection seam to exercise transition cancellation on the real UI.
+  const char* failure = std::getenv("CROSSINK_FAIL_STORAGE_SYNC");
+  return !failure || strcmp(failure, "1") != 0;
+#else
+  return !Storage.ready() || Storage.syncFilesystem();
+#endif
+}
+
+static bool stopStorageForSleep() {
+#ifdef SIMULATOR
+  if (!syncStorageBeforeTransition()) return false;
+  Storage.shutdown();
+  return true;
+#else
+  return Storage.shutdown();
+#endif
+}
+
+static bool restartWithSilentToken(const uint32_t target, const uint32_t payload, const bool restoreUsbSerial = false) {
+  if (deepSleepInProgress) return false;
+  std::optional<RenderLock> lock;
+  if (!RenderLock::heldByCurrentTask()) lock.emplace();
+  if (target == static_cast<uint32_t>(NetworkBootTarget::KOREADER_SYNC)) renderer.clearScreen();
+  GUI.drawPopup(renderer, tr(STR_LOADING));
+  delay(50);
+  // The last popup can read SD fonts. Flush after it, while rendering is
+  // quiescent; a successfully detached USB volume must never be reopened here.
+  if (!syncStorageBeforeTransition()) {
+    silentRebootMagic = 0;
+    silentRebootTarget = 0;
+    silentRebootPayload = 0;
+    clearSilentRestartReaderPageBuild();
+    queueStorageSaveAlert();
+    return false;
+  }
+#ifdef SIMULATOR
+  if (isNetworkBootTargetValue(target) && simulatorInterceptNetworkRestart(target, payload)) return true;
+#endif
+  silentRebootTarget = target | SILENT_REBOOT_FRONTLIGHT_VALID;
+  if (Frontlight.isOn()) silentRebootTarget |= SILENT_REBOOT_FRONTLIGHT_ON;
+  silentRebootPayload = payload;
+  silentRebootMagic = SILENT_REBOOT_MAGIC;
 #ifdef SIMULATOR
   SimulatorLifecycle::setSilentRebootToken(silentRebootMagic, silentRebootTarget, silentRebootPayload);
 #endif
+  if (restoreUsbSerial) handoffUsbOtgToSerialJtag();
   ESP.restart();
+  return true;
 }
 
 static uint32_t silentRestartBookHash(const std::string& bookPath) {
@@ -378,29 +477,17 @@ static void clearSilentRestartReaderPageBuild() {
   silentReaderPageBuildFlags = 0;
 }
 
-static void silentRestartToHome(const uint32_t payload, const char* const description) {
-  if (deepSleepInProgress) return;  // sleeping supersedes the heap-defrag reboot
+static bool silentRestartToHome(const uint32_t payload, const char* const description,
+                                const bool restoreUsbSerial = false) {
+  if (deepSleepInProgress) return false;
   clearSilentRestartReaderPageBuild();
-  silentRebootTarget = SILENT_REBOOT_TARGET_HOME;
-  silentRebootPayload = payload;
-  silentRebootMagic = SILENT_REBOOT_MAGIC;
   LOG_DBG("MAIN", "Silent restart (%s)", description);
-  // E-ink retains the previous frame until Home's first paint lands (~2-3s).
-  // Without an overlay, users don't see the reboot and fire input through to
-  // Home. Select on the default selectorIndex=0 then opens the most-recent
-  // book, looking like a trampoline back to the reader they just exited.
-  GUI.drawPopup(renderer, tr(STR_LOADING_POPUP));
-  delay(50);
-  restartWithSilentToken();
+  return restartWithSilentToken(SILENT_REBOOT_TARGET_HOME, payload, restoreUsbSerial);
 }
 
-void silentRestart() { silentRestartToHome(0, "target=home"); }
+bool silentRestart() { return silentRestartToHome(0, "target=home"); }
 
-void restartToHomeAfterStorageHandoff() {
-  // Keep this distinct from other callers: USB Drive has released raw SD
-  // storage and must reboot into Home before any normal filesystem work runs.
-  silentRestart();
-}
+bool restartToHomeAfterStorageHandoff() { return silentRestartToHome(0, "target=home after storage handoff", true); }
 
 void armSilentRestartReaderPageBuild(const std::string& bookPath, const uint16_t spineIndex, const uint16_t targetPage,
                                      const bool autoPageTurnActive) {
@@ -428,33 +515,21 @@ bool consumeSilentRestartReaderPageBuild(const std::string& bookPath, uint16_t& 
   return true;
 }
 
-static void silentRestartToReaderImpl(const bool cleanImageBaseOnEntry) {
-  if (deepSleepInProgress) return;  // sleeping supersedes the heap-defrag reboot
-  silentRebootTarget = SILENT_REBOOT_TARGET_READER;
-  silentRebootPayload = cleanImageBaseOnEntry ? SILENT_REBOOT_READER_CLEAN_IMAGE_BASE : 0;
-  silentRebootMagic = SILENT_REBOOT_MAGIC;
+bool silentRestartToReader(const bool cleanImageBaseOnEntry) {
   LOG_DBG("MAIN", "Silent restart (target=reader cleanImageBase=%d)", cleanImageBaseOnEntry ? 1 : 0);
-  GUI.drawPopup(renderer, tr(STR_LOADING_POPUP));
-  delay(50);
-  restartWithSilentToken();
+  return restartWithSilentToken(SILENT_REBOOT_TARGET_READER,
+                                cleanImageBaseOnEntry ? SILENT_REBOOT_READER_CLEAN_IMAGE_BASE : 0);
 }
 
-void silentRestartToReader(const bool cleanImageBaseOnEntry) { silentRestartToReaderImpl(cleanImageBaseOnEntry); }
-
-void silentRestartToNetwork(const NetworkBootTarget target, const uint32_t payload) {
-  if (deepSleepInProgress) return;
+bool silentRestartToNetwork(const NetworkBootTarget target, const uint32_t payload) {
+  if (deepSleepInProgress) return false;
   clearSilentRestartReaderPageBuild();
-  silentRebootTarget = static_cast<uint32_t>(target);
-  silentRebootPayload = payload;
-  silentRebootMagic = SILENT_REBOOT_MAGIC;
-  LOG_DBG("MAIN", "Silent restart (target=network/%lu payload=%lu)", static_cast<unsigned long>(silentRebootTarget),
+  LOG_DBG("MAIN", "Silent restart (target=network/%lu payload=%lu)", static_cast<unsigned long>(target),
           static_cast<unsigned long>(payload));
-  GUI.drawPopup(renderer, tr(STR_LOADING_POPUP));
-  delay(50);
-  restartWithSilentToken();
+  return restartWithSilentToken(static_cast<uint32_t>(target), payload);
 }
 
-void silentRestartToManageFonts() { silentRestartToNetwork(NetworkBootTarget::MANAGE_FONTS); }
+bool silentRestartToManageFonts() { return silentRestartToNetwork(NetworkBootTarget::MANAGE_FONTS); }
 
 static uint32_t encodeKOReaderSyncOrientation(const uint8_t orientation) {
   return orientation < CrossPointSettings::ORIENTATION_COUNT ? static_cast<uint32_t>(orientation) + 1 : 0;
@@ -490,8 +565,7 @@ bool startGlobalSyncProgress(const bool networkBootReady, const uint8_t readerOr
   }
 
   if (!networkBootReady) {
-    silentRestartToNetwork(NetworkBootTarget::KOREADER_SYNC, encodeKOReaderSyncOrientation(readerOrientation));
-    return true;
+    return silentRestartToNetwork(NetworkBootTarget::KOREADER_SYNC, encodeKOReaderSyncOrientation(readerOrientation));
   }
 
   const DocumentMatchMethod matchMethod = KOREADER_STORE.getMatchMethod();
@@ -583,14 +657,17 @@ bool handleGlobalPowerButtonAction(const CrossPointSettings::SHORT_PWRBTN action
                                    const QuickLockTrigger quickLockTrigger) {
   switch (action) {
     case CrossPointSettings::SHORT_PWRBTN::SLEEP:
+    case CrossPointSettings::SHORT_PWRBTN::SLEEP_ONLY:
       enterDeepSleep();
+      return true;
+    case CrossPointSettings::SHORT_PWRBTN::WAKE_ONLY:
       return true;
     case CrossPointSettings::SHORT_PWRBTN::QUICK_LOCK:
       if (quickLockTrigger == QuickLockTrigger::None) {
         LOG_ERR("MAIN", "Quick Lock requested without an input trigger");
         return false;
       }
-      buttonShortcutController.toggleQuickLock(millis(), quickLockTrigger,
+      buttonShortcutController.toggleQuickLock(mappedInputManager.buttonSampleTime(), quickLockTrigger,
                                                quickLockTrigger == QuickLockTrigger::LongPower);
       notifyQuickLockChanged();
       return true;
@@ -640,6 +717,9 @@ bool handleGlobalPowerButtonAction(const CrossPointSettings::SHORT_PWRBTN action
       }
       activityManager.goToHotspotFileTransfer();
       return true;
+    case CrossPointSettings::SHORT_PWRBTN::LIBRARY:
+      activityManager.goToLibrary();
+      return true;
     case CrossPointSettings::SHORT_PWRBTN::TOGGLE_FRONTLIGHT: {
       if (!Frontlight.present()) return false;
       const bool lightOn = !Frontlight.isOn();
@@ -649,17 +729,19 @@ bool handleGlobalPowerButtonAction(const CrossPointSettings::SHORT_PWRBTN action
       LOG_INF("LIGHT", "Frontlight toggled %s by shortcut", lightOn ? "on" : "off");
       return true;
     }
+    case CrossPointSettings::SHORT_PWRBTN::TOGGLE_PAGE_TURN_GESTURES:
+      if (!gpio.hasTouch()) return false;
+      SETTINGS.disablePageTurnGestures = !SETTINGS.disablePageTurnGestures;
+      activityManager.persistGlobalSettings();
+      activityManager.requestUpdate();
+      return true;
     case CrossPointSettings::SHORT_PWRBTN::TOGGLE_TOUCHSCREEN:
       if (!gpio.hasTouch()) return false;
       SETTINGS.disableReaderTouchscreen = SETTINGS.disableReaderTouchscreen ? 0 : 1;
       activityManager.persistGlobalSettings();
-      LOG_INF("TOUCH", "Reader touchscreen %s by shortcut", SETTINGS.disableReaderTouchscreen ? "disabled" : "enabled");
-      {
-        RenderLock lock;
-        BookActions::drawToast(
-            renderer, SETTINGS.disableReaderTouchscreen ? tr(STR_TOUCHSCREEN_DISABLED) : tr(STR_TOUCHSCREEN_ENABLED));
-      }
-      delay(1000);
+      LOG_INF("TOUCH", "Touchscreen %s by shortcut", SETTINGS.disableReaderTouchscreen ? "disabled" : "enabled");
+      BookActions::showTouchscreenToast(renderer, activityManager.isReaderActivity(),
+                                        BookActions::TouchscreenToggleSource::Button);
       activityManager.requestUpdate();
       return true;
     default:
@@ -669,6 +751,7 @@ bool handleGlobalPowerButtonAction(const CrossPointSettings::SHORT_PWRBTN action
 }
 
 bool dispatchShortcutAction(const CrossPointSettings::SHORT_PWRBTN action) {
+  if (action == CrossPointSettings::SHORT_PWRBTN::READING_STATS && !SETTINGS.shouldTrackReadingStats()) return false;
   // An EPUB reader may have a per-book orientation that is restored during
   // teardown. Let it hand off Sync Progress before the global restart drops
   // that transient setting.
@@ -724,6 +807,16 @@ CrossPointSettings::SHORT_PWRBTN chordPowerAction(const ButtonShortcutController
       return Power::SYNC_PROGRESS;
     case Chord::NearbyPositionSync:
       return Power::NEARBY_POSITION_SYNC;
+    case Chord::Library:
+      return Power::LIBRARY;
+    case Chord::HomeReader:
+      return Power::HOME_READER;
+    case Chord::BackHome:
+      return Power::BACK_HOME;
+    case Chord::SelectChapter:
+      return Power::SELECT_CHAPTER;
+    case Chord::RotateFlip:
+      return Power::ROTATE_FLIP;
     case Chord::FileTransfer:
       return Power::FILE_TRANSFER;
     case Chord::CalibreWireless:
@@ -748,6 +841,8 @@ CrossPointSettings::SHORT_PWRBTN chordPowerAction(const ButtonShortcutController
       return Power::QUICK_ACTIONS;
     case Chord::ToggleFrontlight:
       return Power::TOGGLE_FRONTLIGHT;
+    case Chord::TogglePageTurnGestures:
+      return Power::TOGGLE_PAGE_TURN_GESTURES;
     case Chord::ToggleTouchscreen:
       return Power::TOGGLE_TOUCHSCREEN;
     default:
@@ -773,7 +868,9 @@ bool dispatchButtonShortcut(const ButtonShortcutController::Result& result) {
     case ButtonShortcutController::Event::ConfiguredAction:
       return dispatchShortcutAction(chordPowerAction(result.action));
     case ButtonShortcutController::Event::TouchscreenEscapeHatch:
-      return activityManager.openReaderSettingsForTouchscreenEscapeHatch();
+      if (activityManager.openReaderSettingsForTouchscreenEscapeHatch()) return true;
+      return deviceUsesGlobalTouchscreenLock() && SETTINGS.disableReaderTouchscreen &&
+             dispatchShortcutAction(CrossPointSettings::SHORT_PWRBTN::TOGGLE_TOUCHSCREEN);
   }
 
   activityManager.loop();
@@ -782,7 +879,6 @@ bool dispatchButtonShortcut(const ButtonShortcutController::Result& result) {
 }
 
 namespace {
-constexpr uint16_t POST_SLEEP_SCREEN_SETTLE_MS = 500;
 constexpr uint8_t TILT_SLEEP_MAX_ATTEMPTS = 3;
 constexpr uint16_t TILT_SLEEP_RETRY_DELAY_MS = 10;
 
@@ -852,7 +948,7 @@ bool wasX4ProHomeKeyLongPressed() {
 }
 
 bool unlockX4ProHomeQuickLock(const QuickLockTrigger trigger) {
-  if (!buttonShortcutController.tryUnlockWithTrigger(millis(), trigger)) {
+  if (!buttonShortcutController.tryUnlockWithTrigger(mappedInputManager.buttonSampleTime(), trigger)) {
     return false;
   }
   notifyQuickLockChanged();
@@ -925,19 +1021,29 @@ bool handleX4ProHomeKeyShortcuts() {
     return false;
   }
 
+  const auto dispatchSingleTap = [] {
+    if (SETTINGS.homeButtonTapAction == CrossPointSettings::HOME_BUTTON_BACK_HOME) {
+      // Keep reader menus and other overlays on their existing local Home route.
+      mappedInputManager.queueDeferredHomeGesture();
+      return false;
+    }
+    executeX4ProHomeButtonAction(SETTINGS.homeButtonTapAction, QuickLockTrigger::HomeTap);
+    return true;
+  };
+
+#if FREEINK_DEVICE_EEGO_A4
+  // Quick Lock's double-tap unlock is handled separately, before this function.
+  const bool doubleTapDisabled = SETTINGS.homeButtonDoubleTapAction == CrossPointSettings::IGNORE;
+  if (doubleTapDisabled) x4ProHomeKeyTapPending = false;
+#endif
+
   const unsigned long now = millis();
   bool completedPendingTap = false;
   if (x4ProHomeKeyTapPending && now - lastX4ProHomeKeyTapAt > X4PRO_HOME_KEY_DOUBLE_TAP_MS) {
     // A single-tap action must wait briefly so the reader does not navigate
     // away before a second capacitive-key tap can be recognized.
     x4ProHomeKeyTapPending = false;
-    if (SETTINGS.homeButtonTapAction == CrossPointSettings::HOME_BUTTON_BACK_HOME) {
-      // Keep reader menus and other overlays on their existing local Home route.
-      mappedInputManager.queueDeferredHomeGesture();
-    } else {
-      executeX4ProHomeButtonAction(SETTINGS.homeButtonTapAction, QuickLockTrigger::HomeTap);
-      completedPendingTap = true;
-    }
+    completedPendingTap = dispatchSingleTap();
   }
 
   if (wasX4ProHomeKeyLongPressed()) {
@@ -951,6 +1057,10 @@ bool handleX4ProHomeKeyShortcuts() {
   }
 
   if (!wasX4ProHomeKeyTapped()) return completedPendingTap;
+
+#if FREEINK_DEVICE_EEGO_A4
+  if (doubleTapDisabled) return dispatchSingleTap();
+#endif
 
   if (!x4ProHomeKeyTapPending) {
     lastX4ProHomeKeyTapAt = now;
@@ -972,7 +1082,7 @@ static void saveSleepFrameBuffer() {
   file.close();
 }
 
-static bool loadSleepFrameBuffer() {
+static bool loadSleepFrameBuffer(bool consume = true) {
   HalFile file;
   if (!Storage.openFileForRead("SLP", SLEEP_FRAME_FILE, file)) return false;
   const size_t bufferSize = display.getBufferSize();
@@ -982,7 +1092,7 @@ static bool loadSleepFrameBuffer() {
     Storage.remove(SLEEP_FRAME_FILE);
     return false;
   }
-  Storage.remove(SLEEP_FRAME_FILE);
+  if (consume) Storage.remove(SLEEP_FRAME_FILE);
   return true;
 }
 
@@ -1023,7 +1133,7 @@ bool shouldClearX4WakeGhosting() {
 
 // Wake validation runs before the SD card and its settings file are available.
 // Mirror the one setting that changes its behavior while entering sleep, so a
-// deliberate short sleep press can wake the device even after the button has
+// permitted short wake press can pass verification even after the button has
 // been released during boot. The write is skipped when the value is unchanged.
 constexpr char WAKE_NVS_NAMESPACE[] = "crosspoint";
 constexpr char WAKE_SHORT_PRESS_KEY[] = "wakeShortPr";
@@ -1043,7 +1153,7 @@ bool readWakeShortPressFromNvs() {
 
 void mirrorWakeShortPressToNvs() {
 #ifndef SIMULATOR
-  const uint8_t expected = SETTINGS.shortPwrBtn == CrossPointSettings::SHORT_PWRBTN::SLEEP ? 1 : 0;
+  const uint8_t expected = SETTINGS.shortPowerPressWakes() ? 1 : 0;
   nvs_handle_t handle;
   if (nvs_open(WAKE_NVS_NAMESPACE, NVS_READWRITE, &handle) != ESP_OK) return;
   uint8_t current = 0;
@@ -1057,71 +1167,304 @@ void mirrorWakeShortPressToNvs() {
 }
 
 // Enter deep sleep mode
-void enterDeepSleep(bool fromTimeout) {
-  HalPowerManager::Lock powerLock;  // Ensure we are at normal CPU frequency for sleep preparation
-  APP_STATE.lastSleepFromReader = activityManager.isReaderActivity();
+#if FREEINK_DEVICE_PICCO
+struct SleepChargeOverlay {
+  HeapByteBuffer frame;
+  Rect strip;
+  bool monochrome = false;
+  int paintedPercent = -1;
 
-  const bool isQuickResumeSleep =
-      SETTINGS.sleepScreen == CrossPointSettings::SLEEP_SCREEN_MODE::QUICK_RESUME ||
-      (fromTimeout &&
-       SETTINGS.quickResumeSleepScreen == CrossPointSettings::QUICK_RESUME_SLEEP_SCREEN::QUICK_RESUME_AFTER_TIMEOUT);
+#if CROSSINK_BATTERY_DIAG_LOG
+  static void pollChargeComplete(void* context, const HalPowerManager::ChargerStatus& status) {
+    auto* overlay = static_cast<SleepChargeOverlay*>(context);
+    const int percent = overlay ? overlay->paintedPercent : -1;
+    BatteryDiagnosticLog::pollChargeComplete(BoardConfig::ACTIVE.name, &percent, &status);
+  }
+#endif
+
+  static void draw(void* context, bool charging, uint16_t percent) {
+    auto& overlay = *static_cast<SleepChargeOverlay*>(context);
+    std::optional<RenderLock> lock;
+    if (!RenderLock::heldByCurrentTask()) lock.emplace();
+    memcpy(renderer.getFrameBuffer(), overlay.frame.get(), renderer.getBufferSize());
+    const auto& metrics = UITheme::getInstance().getMetrics();
+    renderer.fillRect(overlay.strip.x, overlay.strip.y, overlay.strip.width, overlay.strip.height, false);
+    char text[24];
+    snprintf(text, sizeof(text), "%u%%", static_cast<unsigned>(percent));
+    const int x = overlay.strip.x + (overlay.strip.width - metrics.batteryWidth -
+                                     renderer.getTextWidth(SMALL_FONT_ID, text) - BaseTheme::batteryPercentSpacing) /
+                                        2;
+    const int textY = overlay.strip.y + 6;
+    const int iconY = textY + 5;
+    // The shared status-bar icon uses USB presence. This strip must distinguish
+    // a plugged-in battery from one that is actively charging.
+    BaseTheme::drawBatteryOutline(renderer, x, iconY, metrics.batteryWidth, metrics.batteryHeight);
+    if (charging) {
+      BaseTheme::drawBatteryLightningBolt(renderer, x + 4, iconY + 2, true);
+    } else {
+      renderer.fillRect(x + 2, iconY + 2, (metrics.batteryWidth - 5) * percent / 100, metrics.batteryHeight - 4, true);
+    }
+    renderer.drawText(SMALL_FONT_ID, x + metrics.batteryWidth + BaseTheme::batteryPercentSpacing, textY, text);
+    if (overlay.monochrome) {
+      renderer.displayBuffer(HalDisplay::FAST_REFRESH);
+      overlay.paintedPercent = percent;
+    } else {
+      // Do not flatten grayscale frames when the retained overlay is unavailable.
+      if (renderer.displayRetainedGrayscaleOverlay(overlay.strip.x, overlay.strip.y, overlay.strip.width,
+                                                   overlay.strip.height)) {
+        overlay.paintedPercent = percent;
+      }
+    }
+    memcpy(renderer.getFrameBuffer(), overlay.frame.get(), renderer.getBufferSize());
+  }
+};
+
+static bool holdPiccoUsbSleep(SleepChargeOverlay* overlay = nullptr) {
+  auto draw = overlay ? SleepChargeOverlay::draw : nullptr;
+#if CROSSINK_BATTERY_DIAG_LOG
+  return powerManager.holdWhileUsbPowered(
+      gpio, draw, overlay,
+      BatteryDiagnosticLog::enabled() && Storage.ready() ? SleepChargeOverlay::pollChargeComplete : nullptr);
+#else
+  return powerManager.holdWhileUsbPowered(gpio, draw, overlay);
+#endif
+}
+
+static bool holdSleepWhileUsbPowered(bool monochrome = false) {
+  if (!gpio.isUsbConnected()) return false;
+  // One runtime-sized snapshot in PSRAM, only during USB sleep. It restores
+  // the draw buffer after each strip; it is never needed on constrained C3s.
+  int top, right, bottom, left;
+  renderer.getOrientedViewableTRBL(&top, &right, &bottom, &left);
+  const int height =
+      std::max(renderer.getLineHeight(SMALL_FONT_ID), UITheme::getInstance().getMetrics().batteryHeight) + 16;
+  SleepChargeOverlay overlay{
+      makePsramByteBufferNoThrow(renderer.getBufferSize()),
+      Rect{left, renderer.getScreenHeight() - bottom - height, renderer.getScreenWidth() - left - right, height},
+      monochrome};
+  if (!overlay.frame) {
+    LOG_ERR("MAIN", "No PSRAM for sleep charge strip; retaining sleep image");
+    return holdPiccoUsbSleep();
+  }
+  memcpy(overlay.frame.get(), renderer.getFrameBuffer(), renderer.getBufferSize());
+  const bool buttonPressed = holdPiccoUsbSleep(&overlay);
+  if (!buttonPressed && overlay.paintedPercent >= 0) {
+    std::optional<RenderLock> lock;
+    if (!RenderLock::heldByCurrentTask()) lock.emplace();
+    if (overlay.monochrome) {
+      renderer.displayBuffer(HalDisplay::FAST_REFRESH);
+    } else if (!renderer.displayRetainedGrayscaleOverlay(overlay.strip.x, overlay.strip.y, overlay.strip.width,
+                                                         overlay.strip.height, true)) {
+      LOG_ERR("MAIN", "Could not restore retained sleep image after USB hold");
+    }
+  }
+  return buttonPressed;
+}
+#endif
+
+#ifndef SIMULATOR
+namespace {
+bool canJoinForSleepSync() {
+  uint16_t battery = 0;
+  if (powerManager.readBatteryPercentage(battery) && battery < 20) {
+    LOG_INF("SLP", "Sleep sync Wi-Fi join skipped: battery %u%% is below 20%%", battery);
+    return false;
+  }
+  if (WIFI_STORE.getCredentialCount() == 0) {
+    LOG_INF("SLP", "Sleep sync Wi-Fi join skipped: no saved network");
+    return false;
+  }
+  return true;
+}
+
+bool connectForSleepSync() {
+  if (hasActiveStationWifiConnection()) return true;
+  if (!canJoinForSleepSync()) return false;
+
+  // Try one saved network, preferring the last-used credentials. No foreground
+  // Wi-Fi screen, new credentials or SDK-managed network selection at bedtime.
+  auto credential = WIFI_STORE.findCredential(WIFI_STORE.getLastConnectedSsid());
+  if (!credential) credential = WIFI_STORE.getCredentialAt(0);
+  if (!credential) {
+    LOG_INF("SLP", "Sleep sync Wi-Fi join skipped: no saved network");
+    return false;
+  }
+
+  WiFi.persistent(false);
+  if (!WiFi.mode(WIFI_STA)) {
+    LOG_ERR("SLP", "Could not enable Wi-Fi for sleep sync");
+    return false;
+  }
+  WiFi.begin(credential->ssid.c_str(), credential->password.c_str());
+  constexpr uint32_t JOIN_TIMEOUT_MS = 10000;
+  const uint32_t started = millis();
+  while (!hasActiveStationWifiConnection() && millis() - started < JOIN_TIMEOUT_MS) delay(50);
+  if (!hasActiveStationWifiConnection()) {
+    LOG_INF("SLP", "Sleep sync Wi-Fi join failed");
+    return false;
+  }
+  return true;
+}
+
+void runSleepSync(const SleepSyncBook& book, [[maybe_unused]] bool preparingBooks = false) {
+  if (book.path.empty()) return;
+#if FREEINK_DEVICE_PICCO
+  // Preserve the existing USB-powered sleep behavior: the retained frame is
+  // used for charge-status repaints, and should not wait on a network join.
+  if (!preparingBooks && gpio.isUsbConnected()) return;
+#endif
+  LOG_INF("SLP", "Starting Sync on Sleep");
+  const bool wasConnected = hasActiveStationWifiConnection();
+  // Reuse a successful plugin connection, but do not repeat a failed join or
+  // map EPUB progress when we already know there's no eligible connection.
+  if (!wasConnected && (book.pluginJoinAttempted || !canJoinForSleepSync())) return;
+  SleepBookSync::run(book.path, book.progressSafe, wasConnected ? hasActiveStationWifiConnection : connectForSleepSync);
+  if (!wasConnected && WiFi.getMode() == WIFI_STA) {
+    // Do not hold a connection we brought up through SD shutdown, including
+    // when storage shutdown fails and the application has to remain awake.
+    WiFi.disconnect(true);
+    WiFi.mode(WIFI_OFF);
+  }
+}
+}  // namespace
+#endif
+
+static void sleepWithChargingPreparation(SleepRequest request) {
+  const bool cableBoot = request.isCableBoot();
+  HalPowerManager::Lock powerLock;  // Ensure we are at normal CPU frequency for sleep preparation
+  if (!cableBoot) APP_STATE.lastSleepFromReader = activityManager.isReaderActivity();
+
+  const bool isQuickResumeSleep = SETTINGS.usesQuickResumeSleep(request.allowsTimeoutQuickResume());
   // Every sleep mode leaves a complete retained frame on the e-ink panel. Keep
   // it visible until the first useful reader or Home paint replaces it.
   APP_STATE.showBootScreen = false;
 
-  APP_STATE.saveToFile();
-
   // Commit to sleeping before goToSleep() runs the outgoing activity's onExit():
   // a WiFi activity would otherwise silentRestart() here and reboot instead.
   deepSleepInProgress = true;
-  activityManager.goToSleep(fromTimeout);
+  // Plugin delivery and Sync on Sleep can take a while. Darken the screen now,
+  // but let the outgoing activity save the user's chosen light state.
+  Frontlight.setOutputSuspended(true);
+  const bool prepare = deviceSupportsChargePreparation() && !APP_STATE.chargePreparationFolder.empty() &&
+                       Storage.ready() && ChargingBookPreparation::hasExternalPower();
+  SleepSyncBook* sleepSync = nullptr;
+  void (*beforePreparation)(const SleepSyncBook&) = nullptr;
+#ifndef SIMULATOR
+  if (prepare && cableBoot) gpio.startButtonCapture();
+  if (!prepare) gpio.stopButtonCapture();
+  SleepSyncBook syncBook;
+  if (!cableBoot && APP_STATE.lastSleepFromReader && KOREADER_STORE.getSyncOnSleep() &&
+      KOREADER_STORE.hasCredentials()) {
+    sleepSync = &syncBook;
+    beforePreparation = [](const SleepSyncBook& book) { runSleepSync(book, true); };
+  }
+#endif
+  ChargingBookPreparation preparation;
+  [[maybe_unused]] const bool monochromeSleepFrame =
+      activityManager.goToSleep(request, prepare ? &preparation : nullptr, sleepSync, beforePreparation);
+  trustedtime::note();
+  // Reader exit may already have saved this state. Save after the sleep screen
+  // appears, skipping an unchanged snapshot while still retrying failed saves.
+  APP_STATE.saveToFile();
 
-  if (isQuickResumeSleep) {
+  // Refreshes are synchronous; display.deepSleep() also finishes pending
+  // display work and power-off, so an extra settle delay serves no purpose.
+  if (!cableBoot && isQuickResumeSleep) {
     saveSleepFrameBuffer();
-  } else {
+  } else if (!cableBoot) {
     if (Storage.exists(SLEEP_FRAME_FILE)) {
       // A stale Quick Resume frame must not replace the selected sleep screen during wake.
       Storage.remove(SLEEP_FRAME_FILE);
     }
-    delay(POST_SLEEP_SCREEN_SETTLE_MS);
   }
 
-  if (halClock.isAvailable() && SETTINGS.autoBackupStats != 0) {
+  if (halClock.isAvailable() && SETTINGS.shouldTrackReadingStats() && SETTINGS.autoBackupStats != 0) {
     ReadingStatsDateTime now;
     if (getCurrentLocalReadingStatsDateTime(now) && !backupGlobalStats(false)) {
       LOG_ERR("MAIN", "Automatic reading-stats backup failed before deep sleep");
     }
   }
 
+  bool usbWakeRequested = prepare && preparation.pollWake();
+#ifndef SIMULATOR
+  // Reader teardown and all sleep rendering are done. Sync does not touch the
+  // framebuffer or hold RenderLock, and still has access to mounted storage.
+  if (sleepSync && !usbWakeRequested) runSleepSync(*sleepSync);
+#endif
+
   // Last chance to sample: startDeepSleep() cuts the SD rail on X3, so nothing
   // can be written again until the next wake.
   BatteryDiagnosticLog::record(BatteryDiagnosticLog::Event::Sleep, BoardConfig::ACTIVE.name);
-  // All sleep-time file writes are complete. Stop SDMMC before the power path
-  // cuts peripheral rails and isolates the bus pads; SPI boards are a no-op.
-  Storage.shutdown();
+  std::optional<RenderLock> storageSleepLock;
+  if (!RenderLock::heldByCurrentTask()) storageSleepLock.emplace();
+  libraryScanSleepToken.save(!library::libraryIndexNeedsRefresh());
+  // Flush and stop SDMMC before cutting rails or isolating the bus pads.
+#if FREEINK_DEVICE_PICCO && CROSSINK_BATTERY_DIAG_LOG
+  // Preserve writes before a potentially hours-long USB hold, then leave the
+  // card mounted for a charge-complete row until unplug or button wake.
+  const bool logWhileUsb =
+      BatteryDiagnosticLog::enabled() && gpio.isUsbConnected() && Storage.ready() && !usbWakeRequested;
+  const bool storageSynced = !logWhileUsb || Storage.syncFilesystem();
+  if (storageSynced && logWhileUsb) {
+    usbWakeRequested = holdSleepWhileUsbPowered(monochromeSleepFrame);
+  }
+  const bool storageStopped = storageSynced && stopStorageForSleep();
+#else
+  const bool storageStopped = stopStorageForSleep();
+#endif
+  if (!storageStopped) {
+    deepSleepInProgress = false;
+    APP_STATE.quickLockResumePending = false;
+    APP_STATE.quickLockRestoreFrontlight = false;
+    if (buttonShortcutController.isQuickLocked()) {
+      buttonShortcutController.toggleQuickLock(millis(), buttonShortcutController.quickLockTrigger());
+    }
+#ifndef SIMULATOR
+    gpio.startButtonCapture();
+#endif
+    Frontlight.setOutputSuspended(false);
+    queueStorageSaveAlert();
+    activityManager.goHome();
+    return;
+  }
 
+#if FREEINK_DEVICE_PICCO
+#if CROSSINK_BATTERY_DIAG_LOG
+  if (!logWhileUsb && !usbWakeRequested) usbWakeRequested = holdSleepWhileUsbPowered(monochromeSleepFrame);
+#else
+  if (!usbWakeRequested) usbWakeRequested = holdSleepWhileUsbPowered(monochromeSleepFrame);
+#endif
+#endif
   putTiltSensorToSleepForDeepSleep();
   display.deepSleep();
   mirrorWakeShortPressToNvs();
+  if (prepare) {
+    // Power can arrive after an unplug cancels indexing, while the final
+    // screen or storage is still shutting down. Consume those queued edges
+    // before the normal deep-sleep path waits for the button to be released.
+    if (!usbWakeRequested) usbWakeRequested = preparation.finishWake();
+#ifndef SIMULATOR
+    gpio.stopButtonCapture();
+#endif
+  }
   LOG_DBG("MAIN", "Entering deep sleep");
 
+  if (usbWakeRequested) {
+    // A short press may already be released after display shutdown. Preserve
+    // the accepted wake through reset instead of depending on its GPIO level.
+    usbSleepWakeToken.arm();
+    ESP.restart();
+    return;
+  }
   powerManager.startDeepSleep(gpio);
 }
 
-void setupDisplayAndFonts(const bool seamless, const bool loadReaderResources, const bool useReaderRenderStack) {
-#if !defined(SIMULATOR) && !FREEINK_MCU_C3
-  // C3 X3/X4 detection already runs in HalGPIO::begin() before SPI owns the
-  // panel pins. S3 boards initialize display SPI inside display.begin(), so an
-  // X4 Pro must resolve a UC8179 replacement panel here, before driver selection.
-  static bool controllerResolved = false;
-  if (!controllerResolved) {
-    controllerResolved = true;
-    if (freeink::applyXteinkDisplayController()) {
-      LOG_DBG("MAIN", "Panel controller: UltraChip UC81xx variant detected");
-    }
-  }
-#endif
+void enterDeepSleep(bool fromTimeout) {
+  sleepWithChargingPreparation({.trigger = fromTimeout ? SleepTrigger::Timeout : SleepTrigger::PowerButton});
+}
 
+void setupDisplayAndFonts(const bool seamless, const bool loadReaderResources, bool useReaderRenderStack,
+                          const bool builtInUiOnly = false) {
 #ifdef SIMULATOR
   (void)seamless;
   display.begin();
@@ -1129,13 +1472,23 @@ void setupDisplayAndFonts(const bool seamless, const bool loadReaderResources, c
   display.begin(seamless);
 #endif
   renderer.begin();
+  renderer.setViewableInsets(HalScreenCalibration::load());
   display.setInverted(SETTINGS.screenInverted != 0);
   // FreeInkUI headers need more than 4 KB once the render loop and nested
   // screen builders share the task stack. Some S3 network flows can render a
   // parent screen before their deferred Wi-Fi child is promoted, so their
   // caller selects the reader-sized stack. Lightweight network targets use
   // 8 KB; reader rendering retains its 16 KB budget.
-  activityManager.begin(useReaderRenderStack ? READER_RENDER_TASK_STACK_BYTES : NETWORK_RENDER_TASK_STACK_BYTES);
+#ifdef SIMULATOR
+  if (std::getenv("CROSSINK_SIMULATOR_SMOKE_CHARGE_PREPARATION_SMALL_STACK")) useReaderRenderStack = false;
+#endif
+  activityManager.begin(useReaderRenderStack ? ActivityManager::ReaderRenderStackBytes
+                                             : NETWORK_RENDER_TASK_STACK_BYTES);
+
+  renderer.insertFont(UI_10_FONT_ID, ui10FontFamily);
+  renderer.insertFont(UI_12_FONT_ID, ui12FontFamily);
+  renderer.insertFont(SMALL_FONT_ID, smallFontFamily);
+  if (builtInUiOnly) return;  // Recovery must not open SD fonts, caches or other private data.
 
   // Initialize font decompressor for compressed reader fonts
   if (!fontDecompressor.init()) {
@@ -1144,23 +1497,56 @@ void setupDisplayAndFonts(const bool seamless, const bool loadReaderResources, c
   fontCacheManager.setFontDecompressor(&fontDecompressor);
   renderer.setFontCacheManager(&fontCacheManager);
 
-  renderer.insertFont(LEXENDDECA_10_FONT_ID, lexenddeca10FontFamily);
-  renderer.insertFont(LEXENDDECA_12_FONT_ID, lexenddeca12FontFamily);
-  renderer.insertFont(LEXENDDECA_14_FONT_ID, lexenddeca14FontFamily);
-  renderer.insertFont(LEXENDDECA_16_FONT_ID, lexenddeca16FontFamily);
-  renderer.insertFont(BITTER_10_FONT_ID, bitter10FontFamily);
-  renderer.insertFont(BITTER_12_FONT_ID, bitter12FontFamily);
-  renderer.insertFont(BITTER_14_FONT_ID, bitter14FontFamily);
-  renderer.insertFont(BITTER_16_FONT_ID, bitter16FontFamily);
-  renderer.insertFont(UI_10_FONT_ID, ui10FontFamily);
-  renderer.insertFont(UI_12_FONT_ID, ui12FontFamily);
-  renderer.insertFont(SMALL_FONT_ID, smallFontFamily);
-
-  if (loadReaderResources) {
-    sdFontSystem.begin(renderer);
-  } else {
-    LOG_DBG("MAIN", "Skipping EPUB scratch workspace and SD fonts for minimal network boot");
+#if !CROSSINK_SCALABLE_FONTS
+  renderer.insertFont(LEXENDDECA_10_FONT_ID, lexenddeca10FontFamily.withSize(LEXENDDECA_10_FONT_ID, 10));
+  renderer.insertFont(LEXENDDECA_12_FONT_ID, lexenddeca12FontFamily.withSize(LEXENDDECA_10_FONT_ID, 12));
+  renderer.insertFont(LEXENDDECA_14_FONT_ID, lexenddeca14FontFamily.withSize(LEXENDDECA_10_FONT_ID, 14));
+  renderer.insertFont(LEXENDDECA_16_FONT_ID, lexenddeca16FontFamily.withSize(LEXENDDECA_10_FONT_ID, 16));
+  renderer.insertFont(BITTER_10_FONT_ID, bitter10FontFamily.withSize(BITTER_10_FONT_ID, 10));
+  renderer.insertFont(BITTER_12_FONT_ID, bitter12FontFamily.withSize(BITTER_10_FONT_ID, 12));
+  renderer.insertFont(BITTER_14_FONT_ID, bitter14FontFamily.withSize(BITTER_10_FONT_ID, 14));
+  renderer.insertFont(BITTER_16_FONT_ID, bitter16FontFamily.withSize(BITTER_10_FONT_ID, 16));
+#endif
+  // Network screens can return Home without another reboot. Keep the lookup
+  // callback available for the next reader, without loading font data here.
+  sdFontSystem.begin(renderer, loadReaderResources);
+  if (!loadReaderResources) {
+    LOG_DBG("MAIN", "Deferring SD reader fonts for minimal network boot");
   }
+  // Set up lazy UI fallback; the first missing character loads it before shaping/drawing.
+  filenameFontSystem.enableOnDemand(renderer);
+}
+
+static bool isolatedBoot = false;
+
+static void finishBootInput() {
+#ifndef SIMULATOR
+  gpio.startButtonCapture();  // Devices without background capture use the normal polling fallback.
+#endif
+  if (pending_firmware_boot::pending()) {
+    mappedInputManager.update();
+    if (activityManager.paintUsableBootScreen()) pending_firmware_boot::confirm();
+  }
+}
+
+// Main-task only; called before the first render or while holding RenderLock.
+static void applyDarkModeSchedule(const bool atBoot) {
+  if (!SETTINGS.darkModeScheduleEnabled || SETTINGS.slideSwitchControlsDarkMode()) return;
+  const auto boundary = DarkModeSchedule::latestBoundary(trustedtime::wallNow(), SETTINGS.clockUtcOffsetQ,
+                                                         SETTINGS.darkModeOnSlot, SETTINGS.darkModeOffSlot);
+  if (!boundary.isNew(SETTINGS.darkModeAppliedBoundary)) return;
+
+  const bool changed = (SETTINGS.screenInverted != 0) != boundary.on;
+  SETTINGS.screenInverted = boundary.on ? 1 : 0;
+  SETTINGS.darkModeAppliedBoundary = boundary.key;
+  if (atBoot) {
+    SETTINGS.saveToFile();
+  } else {
+    // A reader can own temporary per-book overrides, even under a modal.
+    activityManager.persistGlobalSettings();
+    if (changed) activityManager.requestUpdate();
+  }
+  LOG_INF("DARK", "Schedule applied: %s", boundary.on ? "on" : "off");
 }
 
 void setup() {
@@ -1170,7 +1556,13 @@ void setup() {
   BoardConfig::holdPowerRails();
 
   const esp_reset_reason_t rawResetReason = esp_reset_reason();
+  if (rawResetReason != ESP_RST_DEEPSLEEP &&
+      !(rawResetReason == ESP_RST_SW && silentRebootMagic == SILENT_REBOOT_MAGIC)) {
+    ProgressBookIterator::resetLegacyLookups();
+  }
   const esp_sleep_wakeup_cause_t rawWakeupCause = esp_sleep_get_wakeup_cause();
+  const bool usbSleepWake = usbSleepWakeToken.consume(rawResetReason == ESP_RST_SW);
+  if (libraryScanSleepToken.consume(rawResetReason == ESP_RST_DEEPSLEEP)) library::restoreLibraryIndexAfterSleep();
 
 #ifdef ENABLE_SERIAL_LOG
 #ifdef CROSSPOINT_WAIT_FOR_USB_SERIAL
@@ -1207,7 +1599,10 @@ void setup() {
 
   // Read-and-clear so a panic later in setup() doesn't loop into silent reboot.
   // Validate the target too — RTC_NOINIT memory is uninitialized on cold boot.
-  const bool isSilentReboot = (silentRebootMagic == SILENT_REBOOT_MAGIC);
+  const bool isSilentReboot = (silentRebootMagic == SILENT_REBOOT_MAGIC) && !pending_firmware_boot::pending();
+  const bool hasRestartFrontlight = (silentRebootTarget & SILENT_REBOOT_FRONTLIGHT_VALID) != 0;
+  const bool restartFrontlightOn = (silentRebootTarget & SILENT_REBOOT_FRONTLIGHT_ON) != 0;
+  silentRebootTarget &= ~(SILENT_REBOOT_FRONTLIGHT_VALID | SILENT_REBOOT_FRONTLIGHT_ON);
   const bool isValidSilentTarget =
       silentRebootTarget <= SILENT_REBOOT_TARGET_READER || isNetworkBootTargetValue(silentRebootTarget);
   const uint32_t snapshotTarget = (isSilentReboot && isValidSilentTarget) ? silentRebootTarget : 0;
@@ -1215,17 +1610,10 @@ void setup() {
   const bool cleanImageBaseOnEntry =
       snapshotTarget == SILENT_REBOOT_TARGET_READER && (snapshotPayload & SILENT_REBOOT_READER_CLEAN_IMAGE_BASE) != 0;
   const bool isNetworkResume = snapshotTarget >= static_cast<uint32_t>(NetworkBootTarget::OTA);
-  // KOReader Sync, OPDS, File Transfer, and Manage Fonts can render their
-  // parent screens while a deferred Wi-Fi child is completing. On S3 devices,
-  // keep the reader-sized render stack without loading the rest of the reader
-  // resources. C3 devices retain the smaller network stack to preserve their
-  // tighter internal-RAM budget.
-  const bool useReaderRenderStack =
-      !isNetworkResume ||
-      (FREEINK_MCU_S3 && (snapshotTarget == static_cast<uint32_t>(NetworkBootTarget::KOREADER_SYNC) ||
-                          snapshotTarget == static_cast<uint32_t>(NetworkBootTarget::OPDS) ||
-                          snapshotTarget == static_cast<uint32_t>(NetworkBootTarget::FILE_TRANSFER) ||
-                          snapshotTarget == static_cast<uint32_t>(NetworkBootTarget::MANAGE_FONTS)));
+  // Network screens need the reader-sized render stack on S3, including OTA
+  // and KOReader Auth after their Wi-Fi child completes. C3 retains the smaller
+  // network stack to preserve internal RAM.
+  const bool useReaderRenderStack = !isNetworkResume || FREEINK_MCU_S3;
   silentRebootMagic = 0;
   silentRebootTarget = 0;
   silentRebootPayload = 0;
@@ -1234,16 +1622,25 @@ void setup() {
   }
 
   gpio.begin();
+#if FREEINK_DEVICE_PICCO
+  // Latch the boot position without changing the saved firmware state.
+  piccoSlideSwitch.update(gpio.isToggleSwitchOn());
+#endif
   // Sticky shares Confirm and Power on one GPIO. Emit Power first so the
   // configured shortcut wins; MappedInputManager mirrors it back to Confirm
   // only on screens that explicitly allow the fallback.
   gpio.setSharedConfirmPowerShortPressEmitsPower(true);
   powerManager.begin();
+#if FREEINK_DEVICE_PICCO
+  powerManager.restoreBatteryAfterSleep(usbSleepWake);
+#endif
 
-  const auto wakeupReason = gpio.getWakeupReason();
+  const auto wakeupReason = usbSleepWake ? HalGPIO::WakeupReason::PowerButton : gpio.getWakeupReason();
 #ifndef SIMULATOR
   const bool shortPressWakes = readWakeShortPressFromNvs();
-  if (wakeupReason == HalGPIO::WakeupReason::PowerButton && !gpio.verifyPowerButtonWakeup(shortPressWakes)) {
+  if (!pending_firmware_boot::pending() && wakeupReason == HalGPIO::WakeupReason::PowerButton && !usbSleepWake &&
+      !(FREEINK_DEVICE_PICCO && gpio.isUsbConnected()) &&
+      !gpio.verifyPowerButtonWakeup(shortPressWakes, CrossPointSettings::POWER_BUTTON_LONG_PRESS_MS)) {
     LOG_DBG("MAIN", "Power-button wake not held through verification, sleeping");
     powerManager.startDeepSleep(gpio);
   }
@@ -1257,13 +1654,28 @@ void setup() {
                                   ? MappedInputManager::Button::Down
                                   : MappedInputManager::Button::Up;
   const bool recoveryFirmwareMode = wakeupReason == HalGPIO::WakeupReason::PowerButton && !BoardConfig::isPaperMono() &&
-                                    mappedInputManager.isPressed(recoveryButton);
+                                    !FREEINK_DEVICE_PICCO && mappedInputManager.isPressed(recoveryButton);
 #else
   const bool recoveryFirmwareMode = false;
 #endif
 
   halTiltSensor.begin();
   halClock.begin();
+  trustedtime::initWallClock();
+#ifndef SIMULATOR
+  // Convert the RTC's UTC calendar without depending on the display timezone.
+  uint16_t rtcYear;
+  uint8_t rtcMonth, rtcDay, rtcHour, rtcMinute, rtcSecond;
+  if (halClock.getReadingDateTime(rtcYear, rtcMonth, rtcDay, rtcHour, rtcMinute, rtcSecond)) {
+    int year = rtcYear - (rtcMonth <= 2);
+    const int era = year / 400;
+    const unsigned yoe = year - era * 400;
+    const unsigned doy = (153 * (rtcMonth + (rtcMonth > 2 ? -3 : 9)) + 2) / 5 + rtcDay - 1;
+    const int64_t days = era * 146097LL + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719468;
+    trustedtime::adopt(days * 86400 + rtcHour * 3600 + rtcMinute * 60 + rtcSecond);
+  }
+#endif
+  trustedtime::init();
 
 #if FREEINK_DEVICE_X4 || FREEINK_DEVICE_X3
   LOG_INF("MAIN", "Hardware detect: %s", gpio.deviceIsX3() ? "X3" : "X4");
@@ -1278,16 +1690,59 @@ void setup() {
 #endif
 #endif
 
+  bool cablePreparation = false;
   LOG_INF("BOOT", "Wake route: %s", wakeupRouteName(wakeupReason));
+  wakePowerReleasePending = wakeupReason == HalGPIO::WakeupReason::PowerButton;
+#if FREEINK_DEVICE_PICCO && !defined(SIMULATOR)
+  // A Picco cold boot can report Other even when Power is physically held.
+  if (wakeupReason == HalGPIO::WakeupReason::Other && gpio.isPowerButtonPhysicallyPressed()) {
+    wakePowerReleasePending = true;
+  }
+#endif
+  if (wakePowerReleasePending) {
+    mappedInputManager.suppressNextPowerRelease();
+    mappedInputManager.suppressNextPowerConfirmRelease();
+  }
   switch (wakeupReason) {
     case HalGPIO::WakeupReason::PowerButton:
-      wakePowerReleasePending = true;
       break;
     case HalGPIO::WakeupReason::AfterUSBPower:
-      // TEMP: continue booting while diagnosing post-flash/reset behavior.
-      // Normal behavior is to go back to sleep when USB power causes a cold boot.
-      LOG_INF("BOOT", "AfterUSBPower route: TEMP continuing boot instead of deep sleep");
+      if (pending_firmware_boot::pending()) break;  // First boot must not go back to sleep before verification.
+#if FREEINK_DEVICE_EEGO_A4
+      // Native-USB resets after flashing can report POWERON. Keep A4 awake
+      // so a flash or USB Drive exit cannot immediately send it back to sleep.
+      LOG_INF("BOOT", "AfterUSBPower route: continuing EEGO A4 boot");
       break;
+#endif
+      // Some boards power up on cable insertion. Inspect the card before the
+      // early USB sleep route, without opening Home or starting a reader session.
+#ifndef SIMULATOR
+      if (deviceSupportsChargePreparation() && Storage.begin()) {
+        cablePreparation = APP_STATE.loadFromFile() && !APP_STATE.chargePreparationFolder.empty();
+        if (cablePreparation) break;
+        if (!Storage.shutdown()) {
+          LOG_ERR("BOOT", "USB sleep storage shutdown failed");
+          break;
+        }
+      }
+#endif
+      LOG_INF("BOOT", "AfterUSBPower route: returning to sleep");
+#if FREEINK_DEVICE_PICCO
+      // Keep the retained screen and use the normal USB sleep/wake path.
+      Frontlight.begin(0, 0, false);
+      putTiltSensorToSleepForDeepSleep();
+      {
+        // A cable-only boot reaches this path before the normal settings load.
+        const bool buttonPressed = holdPiccoUsbSleep();
+        if (buttonPressed) {
+          usbSleepWakeToken.arm();
+          ESP.restart();
+          return;
+        }
+      }
+#endif
+      powerManager.startDeepSleep(gpio);
+      return;
     case HalGPIO::WakeupReason::AfterFlash:
       // After flashing, just proceed to boot
       LOG_INF("BOOT", "AfterFlash route: continuing boot");
@@ -1300,41 +1755,102 @@ void setup() {
 
   // SD Card Initialization
   // We need 6 open files concurrently when parsing a new chapter
-  if (!Storage.begin()) {
-    LOG_ERR("MAIN", "SD card initialization failed");
-    setupDisplayAndFonts(isSilentReboot, !isNetworkResume, useReaderRenderStack);
-    activityManager.goToFullScreenMessage("SD card error", EpdFontFamily::BOLD);
+  if (!cablePreparation && !Storage.begin()) {
+    auto description = StrId::STR_SD_START_FAILED;
+#ifndef SIMULATOR
+    switch (Storage.startupError()) {
+      case HalStorage::StartupError::CardNotDetected:
+      case HalStorage::StartupError::CardCommunicationFailure:
+        description = StrId::STR_SD_NO_RESPONSE;
+        break;
+      case HalStorage::StartupError::VolumeMountFailed:
+        description = StrId::STR_SD_MOUNT_FAILED;
+        break;
+      default:
+        break;
+    }
+#endif
+    LOG_ERR("MAIN", "SD card initialization failed: %s", I18n::getInstance().get(description));
+    setupDisplayAndFonts(isSilentReboot, false, useReaderRenderStack, recoveryFirmwareMode);
+    activityManager.goToFullScreenMessage(StrId::STR_SD_START_ERROR, description);
+    // An unmounted card cannot demonstrate a usable reader or recovery picker.
+    // Keep a managed slot pending; proprietary loaders without OTA states are untouched.
     return;
   }
+  if (recoveryFirmwareMode) {
+    // Recovery needs a readable card, not a writable data folder,
+    // SD fonts, saved settings, or a completed reader session.
+    isolatedBoot = true;
+    Frontlight.begin(0, 0, false);
+    setupDisplayAndFonts(false, false, true, /*builtInUiOnly=*/true);
+    ButtonNavigator::setMappedInputManager(mappedInputManager);
+    auto picker = makeUniqueNoThrow<SdFirmwareUpdateActivity>(renderer, mappedInputManager, true);
+    if (picker) {
+      activityManager.replaceActivity(std::move(picker));
+    } else {
+      // Do not allocate a second activity on an already exhausted heap.
+      GUI.drawPopup(renderer, tr(STR_MEMORY_ERROR));
+    }
+    finishBootInput();
+    return;
+  }
+  if (!Storage.ensureDirectoryExists("/.crosspoint")) {
+    LOG_ERR("BOOT", "Cannot create storage folder");
+    setupDisplayAndFonts(false, false, false);
+    activityManager.goToFullScreenMessage(StrId::STR_SD_START_ERROR, StrId::STR_SD_START_FAILED);
+    return;
+  }
+  if (!FilePublication::recoverAtBoot()) LOG_ERR("MAIN", "Interrupted SD transfer needs recovery");
   logBootHeap("storage ready");
+  display.startBegin();
 
   HalSystem::checkPanic();
 
+  if (!PluginBundle::recoverPending()) LOG_ERR("PLUG", "Plugin install recovery pending");
+  // I2C light capabilities must be known before settings validate saved gestures.
+  // Apply brightness and wake policy only after the saved settings are loaded.
+  Frontlight.initializeHardware();
   SETTINGS.loadFromFile();
+#if FREEINK_DEVICE_EEGO_A4
+  // Up + Down resets EEGO, so every boot must restore touch as the recovery path.
+  SETTINGS.disableReaderTouchscreen = 0;
+#endif
+  pluginevents::refreshSubscriptions();
   Storage.installDateTimeCallback(&SETTINGS.clockUtcOffsetQ);
   APP_STATE.loadFromFile();
+#ifdef SIMULATOR
+  prepareSimulatorSmokeState();
+#endif
   mirrorWakeShortPressToNvs();
   // Needs SETTINGS for the clock's UTC offset, so it cannot run any earlier.
   BatteryDiagnosticLog::record(BatteryDiagnosticLog::Event::Wake, BoardConfig::ACTIVE.name,
                                wakeupRouteName(wakeupReason));
   const bool isSleepWake = wakeupReason == HalGPIO::WakeupReason::PowerButton;
-  I18N.setLanguage(static_cast<Language>(SETTINGS.language));
+  I18N.begin(SETTINGS.languageCode, SETTINGS.languageCacheGeneration);
+  HyphenationPackStore::begin();
   // Normal boot store deferral adapted from Sichroteph/YACP commit
   // 20af8aee8d3e1d560456753b08d1f52e5488621f (MIT). Accessors load these
   // stores when Home, reader bookkeeping, or sync actually need them.
-  if (!isNetworkResume) {
+  if (isNetworkResume) {
+    if (snapshotTarget == static_cast<uint32_t>(NetworkBootTarget::KOREADER_SYNC) ||
+        snapshotTarget == static_cast<uint32_t>(NetworkBootTarget::KOREADER_AUTH) ||
+        snapshotTarget == static_cast<uint32_t>(NetworkBootTarget::FILE_TRANSFER)) {
+      KOREADER_STORE.loadFromFile();
+    }
+  } else if (isSleepWake && (rawResetReason == ESP_RST_DEEPSLEEP || usbSleepWake)) {
+    // The power-button route can also be used on cold boot. Only defer after
+    // actual sleep; dictionary lookups and the selector still validate files.
+    LOG_INF("BOOT", "Deferring dictionary validation on wake");
+  } else {
     Dictionary::isValidDictionary();
-  } else if (snapshotTarget == static_cast<uint32_t>(NetworkBootTarget::KOREADER_SYNC) ||
-             snapshotTarget == static_cast<uint32_t>(NetworkBootTarget::KOREADER_AUTH) ||
-             snapshotTarget == static_cast<uint32_t>(NetworkBootTarget::FILE_TRANSFER)) {
-    KOREADER_STORE.loadFromFile();
   }
   UITheme::getInstance().reload();
   ButtonNavigator::setMappedInputManager(mappedInputManager);
   logBootHeap("boot state ready");
   // Silent restarts are invisible recovery steps, so they always retain the
   // current light state rather than applying wake or schedule policy.
-  const bool wasLightOnBeforeSleep = SETTINGS.frontlightOn != 0;
+  const bool wasLightOnBeforeSleep =
+      isSilentReboot && isValidSilentTarget && hasRestartFrontlight ? restartFrontlightOn : SETTINGS.frontlightOn != 0;
   const bool preserveLightAcrossRestart = FrontlightSchedule::shouldPreserveLightAcrossRestart(isSilentReboot);
   bool restoreLightOn = FrontlightSchedule::shouldRestoreLightOnStart(
       preserveLightAcrossRestart, SETTINGS.frontlightRestoreOnWake != 0, wasLightOnBeforeSleep);
@@ -1352,15 +1868,20 @@ void setup() {
       restoreLightOn = false;
     }
   }
-  Frontlight.begin(SETTINGS.frontlightBrightness, SETTINGS.frontlightWarmth, restoreLightOn);
-
-  if (recoveryFirmwareMode) {
-    LOG_INF("MAIN", "Recovery firmware mode (%s + POWER held at boot)",
-            (BoardConfig::isX4Pro() || CROSSINK_APP_DEVICE_X4CLASSIC) ? "DOWN" : "UP");
+  LOG_DBG("LIGHT", "Frontlight boot state: %s (silent=%d)", restoreLightOn ? "on" : "off", isSilentReboot ? 1 : 0);
+  Frontlight.begin(SETTINGS.frontlightBrightness, SETTINGS.frontlightWarmth, restoreLightOn && !cablePreparation);
+  if (cablePreparation) {
+    setupDisplayAndFonts(true, true, true);
+    SleepRequest request{.trigger = SleepTrigger::CableBoot};
+#if FREEINK_DEVICE_PICCO
+    request.hasSavedPage = Storage.exists(SLEEP_FRAME_FILE) && loadSleepFrameBuffer(/*consume=*/false);
+#endif
+    sleepWithChargingPreparation(request);
+    return;
   }
 
-  // First serial output only here to avoid timing inconsistencies for power button press duration verification
-  LOG_DBG("MAIN", "Starting CrossSmudge version " CROSSSMUDGE_VERSION);
+  applyDarkModeSchedule(/*atBoot=*/true);
+  LOG_DBG("MAIN", "Starting CrossSmudge version %s", AppVersion::version());
   logMemoryStats("Boot");
 
   // Resolve the single boot-presentation decision. Skipping the splash also
@@ -1400,10 +1921,14 @@ void setup() {
   const bool shouldRestoreSleepFrame =
       resume == BootResume::SplashlessWake && (isUc8279X3 ? hasValidSleepFrame : Storage.exists(SLEEP_FRAME_FILE));
   bool allowFastInitialReaderRefresh = false;
+  bool x4WakeCanFastPaint = false;
+  bool x3WakeNeedsRefresh = false;
+  // A retained page is useful opening feedback even when a fast refresh is unavailable.
+  bool quickResumeFrameVisible = false;
 
   setupDisplayAndFonts(SleepWakePolicy::shouldInitializeSeamlessly(resume, isUc8279X3, hasValidSleepFrame),
                        resume != BootResume::Network, useReaderRenderStack);
-  logBootHeap("display and selected fonts ready");
+  logBootHeap("display and font resolver ready");
 
   switch (resume) {
     case BootResume::Silent:
@@ -1415,32 +1940,32 @@ void setup() {
               static_cast<unsigned long>(snapshotTarget), ESP.getFreeHeap(), ESP.getMaxAllocHeap());
       break;
     case BootResume::SplashlessWake:
+      // Like upstream, clean the first Home paint unless a saved frame restores
+      // the controller baseline or the recovery below already clears the panel.
+      x3WakeNeedsRefresh = gpio.deviceIsX3();
       // One-shot flag: re-arm the splash for the next ordinary boot. Save
       // before any painting so a hang in the blocking paint path can't strand
       // us in a splashless-with-no-frame loop on the next boot.
       APP_STATE.showBootScreen = true;
       APP_STATE.saveToFile();
       if (shouldRestoreSleepFrame && loadSleepFrameBuffer()) {
-        const bool useDifferentialRefresh = gpio.deviceIsX3();
-        if (useDifferentialRefresh) {
-          // begin() clears the X3 controller RAM, so restore the saved frame as
-          // the baseline before replacing the moon with the loading icon.
+        quickResumeFrameVisible = true;
+        if (gpio.deviceIsX3()) {
+          // begin() clears the X3 controller RAM. Restore the saved frame as
+          // the baseline for the first reader paint without refreshing the panel.
           renderer.cleanupGrayscaleWithFrameBuffer();
-        }
-
-        const auto pageHeight = renderer.getScreenHeight();
-        renderer.drawImage(LoadingIcon, 0, pageHeight - LOADINGICON_HEIGHT, LOADINGICON_WIDTH, LOADINGICON_HEIGHT);
-        if (useDifferentialRefresh) {
-          renderer.displayGrayscaleBase(HalDisplay::FAST_REFRESH);
           allowFastInitialReaderRefresh = true;
-        } else {
-          renderer.displayBuffer(HalDisplay::HALF_REFRESH);
-          if (shouldClearX4WakeGhosting()) {
-            // The X4's explicit wake refresh has already cleaned the retained
-            // frame, so the reader can use its fast initial cycle as well.
-            allowFastInitialReaderRefresh = true;
-          }
+          x3WakeNeedsRefresh = false;
         }
+#ifndef SIMULATOR
+        else if (display.restoreVisibleFrame()) {
+          // Quick Resume left this exact frame on the glass. Rebuild the panel's
+          // old-image plane so the first Home/reader paint only drives changed
+          // pixels, including removal of the sleep moon.
+          allowFastInitialReaderRefresh = true;
+          x4WakeCanFastPaint = true;
+        }
+#endif
       } else if (isUc8279X3 && hasValidSleepFrame) {
         // The frame passed the size preflight but could not be read after display
         // setup. Do one clean, device-specific recovery rather than painting
@@ -1449,6 +1974,7 @@ void setup() {
         Storage.remove(SLEEP_FRAME_FILE);
         renderer.clearScreen();
         renderer.displayBuffer(HalDisplay::HALF_REFRESH);
+        x3WakeNeedsRefresh = false;
       } else if (shouldClearX4WakeGhosting() && SETTINGS.fadingFix != 0) {
         LOG_INF("BOOT", "X4 wake: clearing retained sleep image with half refresh");
         renderer.clearScreen();
@@ -1457,6 +1983,7 @@ void setup() {
         // baseline, so the reader's first page can use its fast initial cycle
         // instead of repeating the cleanup waveform.
         allowFastInitialReaderRefresh = true;
+        x4WakeCanFastPaint = true;
       }
       break;
     case BootResume::Splash:
@@ -1464,10 +1991,10 @@ void setup() {
       break;
   }
 
-  if (recoveryFirmwareMode) {
-    // Skip normal home/reader routing: jump straight into the SD firmware picker.
-    activityManager.replaceActivity(
-        std::make_unique<SdFirmwareUpdateActivity>(renderer, mappedInputManager, /*recoveryMode=*/true));
+  if (pending_firmware_boot::pending()) {
+    // A first boot must demonstrate a usable navigator. Don't mutate the saved
+    // reader position or silently reboot through a book/network resume first.
+    activityManager.goHome();
   } else if (rebootedFromPanic) {
     // If we rebooted from a panic, go to crash report screen to show the panic info
     activityManager.goToCrashReport();
@@ -1488,6 +2015,9 @@ void setup() {
       case NetworkBootTarget::OPDS:
         launched = activityManager.goToOpdsServer(snapshotPayload, true);
         break;
+      case NetworkBootTarget::PLUGINS:
+        launched = activityManager.goToPlugins(true);
+        break;
       case NetworkBootTarget::KOREADER_SYNC:
         launched = startGlobalSyncProgress(true, decodeKOReaderSyncOrientation(snapshotPayload));
         break;
@@ -1507,6 +2037,17 @@ void setup() {
       case NetworkBootTarget::FILE_TRANSFER:
         launched = activityManager.resumeFileTransferFromNetworkBoot(snapshotPayload);
         break;
+      case NetworkBootTarget::DOWNLOAD_ASSETS: {
+        if (!AssetDownloadActivity::validBootPayload(snapshotPayload)) break;
+        auto assets = makeUniqueNoThrow<AssetDownloadActivity>(renderer, mappedInputManager, snapshotPayload);
+        if (assets) {
+          activityManager.replaceActivity(std::move(assets));
+          launched = true;
+        } else {
+          LOG_ERR("MAIN", "OOM: asset downloads after minimal boot");
+        }
+        break;
+      }
       case NetworkBootTarget::MANAGE_FONTS: {
         auto fontsActivity = makeUniqueNoThrow<FontDownloadActivity>(renderer, mappedInputManager);
         if (fontsActivity) {
@@ -1523,6 +2064,13 @@ void setup() {
       LOG_ERR("MAIN", "Minimal network boot target failed; returning home");
       silentRestart();
     }
+  } else if (resume == BootResume::Silent && snapshotTarget == SILENT_REBOOT_TARGET_HOME &&
+             APP_STATE.pendingOverlayResume.returnsToBookList()) {
+    if (APP_STATE.pendingOverlayResume.origin == PendingOverlayOrigin::Library) {
+      activityManager.goToLibrary();
+    } else {
+      activityManager.goToFileBrowser(APP_STATE.pendingOverlayResume.fileBrowserPath);
+    }
   } else if (resume == BootResume::Silent && snapshotTarget == SILENT_REBOOT_TARGET_READER &&
              !APP_STATE.openEpubPath.empty()) {
     activityManager.goToReader(APP_STATE.openEpubPath, false, false, cleanImageBaseOnEntry);
@@ -1538,14 +2086,21 @@ void setup() {
              mappedInputManager.isPressed(MappedInputManager::Button::Back) || APP_STATE.readerActivityLoadCount > 0) {
     // Boot to home screen if no book is open, last sleep was not from reader, back button is held, or reader activity
     // crashed (indicated by readerActivityLoadCount > 0)
-    activityManager.goHome();
+    // Use the first Home paint to clean any retained sleep image without a restored baseline.
+    const auto homeRefreshMode = x3WakeNeedsRefresh || (resume == BootResume::SplashlessWake &&
+                                                        shouldClearX4WakeGhosting() && !x4WakeCanFastPaint)
+                                     ? HalDisplay::HALF_REFRESH
+                                     : HalDisplay::FAST_REFRESH;
+    activityManager.goHome(HomeMenuItem::NONE, homeRefreshMode);
   } else {
     // Clear app state to avoid getting into a boot loop if the epub doesn't load
     const auto path = APP_STATE.openEpubPath;
     APP_STATE.openEpubPath = "";
     APP_STATE.readerActivityLoadCount++;
     APP_STATE.saveToFile();
-    activityManager.goToReader(path, false, allowFastInitialReaderRefresh);
+    // Keep a restored Quick Resume page intact; otherwise use the normal loading delay.
+    const auto notice = quickResumeFrameVisible ? ReaderOpeningNotice::Disabled : ReaderOpeningNotice::Delayed;
+    activityManager.goToReader(path, false, allowFastInitialReaderRefresh, false, notice);
   }
 
   if (resume == BootResume::Silent || resume == BootResume::Network) {
@@ -1565,13 +2120,120 @@ void setup() {
     gpio.update();
   }
 
+  finishBootInput();
   allowSleepAt = millis() + 2000;
 }
 
+#if FREEINK_DEVICE_PICCO
+static bool handleSlideSwitch() {
+  if (!gpio.hasToggleSwitch() || !piccoSlideSwitch.update(gpio.isToggleSwitchOn())) return false;
+  switch (static_cast<CrossPointSettings::SlideSwitchAction>(SETTINGS.slideSwitchAction)) {
+    case CrossPointSettings::SlideSwitchAction::Light:
+      if (!Frontlight.present()) return false;
+      Frontlight.setOn(!Frontlight.isOn());
+      SETTINGS.frontlightOn = Frontlight.isOn();
+      break;
+    case CrossPointSettings::SlideSwitchAction::NightMode:
+      SETTINGS.screenInverted = SETTINGS.screenInverted ? 0 : 1;
+      break;
+    case CrossPointSettings::SlideSwitchAction::TouchControls:
+      SETTINGS.disableReaderTouchscreen = SETTINGS.disableReaderTouchscreen ? 0 : 1;
+      break;
+    case CrossPointSettings::SlideSwitchAction::TiltPageTurn:
+      if (!halTiltSensor.isAvailable()) return false;
+      SETTINGS.tiltPageTurn = SETTINGS.tiltPageTurn == CrossPointSettings::TILT_OFF ? CrossPointSettings::TILT_ON
+                                                                                    : CrossPointSettings::TILT_OFF;
+      halTiltSensor.clearPendingEvents();
+      break;
+    default:
+      LOG_ERR("SWITCH", "Unknown slide switch action");
+      return false;
+  }
+  activityManager.persistGlobalSettings();
+  activityManager.requestUpdate();
+  return true;
+}
+#endif
+
+// Adapted from Justin Mitchell, CrossPoint #4494. The A4 driver keeps panel
+// power on for 500 ms after a completed refresh, regardless of input activity.
+static void idleDisplayWhileAwake() {
+#if FREEINK_DEVICE_EEGO_A4
+  RenderLock lock(RenderLock::Mode::Try);
+  if (lock.ownsLock()) display.controllerIdle();
+#endif
+}
+
+static bool buttonOrTouchActivity() {
+#if CROSSINK_APP_CAP_TOUCH
+  if (gpio.wasTouchActivity()) return true;
+#endif
+  return gpio.wasAnyPressed() || gpio.wasAnyReleased();
+}
+
+// Firmware recovery runs before normal stores are loaded.
+// Sleep must not publish default reader settings or state on these paths.
+static void loopIsolatedBoot() {
+  static unsigned long lastInteraction = millis();
+  mappedInputManager.update();
+  const bool busy = activityManager.preventAutoSleep();
+  if (buttonOrTouchActivity() || busy) lastInteraction = millis();
+  const auto timeout = SETTINGS.getSleepTimeoutMs();
+  auto powerAction = CrossPointSettings::IGNORE;
+  if (powerButtonReleasedSinceWake) {
+    powerAction = getPowerButtonAction();
+  } else if (!gpio.isPressed(HalGPIO::BTN_POWER)) {
+    powerButtonReleasedSinceWake = true;
+  }
+  if (powerAction == CrossPointSettings::SLEEP || powerAction == CrossPointSettings::SLEEP_ONLY ||
+      (timeout && millis() - lastInteraction >= timeout)) {
+    RenderLock lock;
+    GUI.drawPopup(renderer, tr(STR_SLEEPING));
+    if (stopStorageForSleep()) {
+#ifndef SIMULATOR
+      gpio.stopButtonCapture();
+#endif
+      LOG_INF("BOOT", "Sleeping from isolated startup screen");
+      Frontlight.setOutputSuspended(true);
+      putTiltSensorToSleepForDeepSleep();
+      display.deepSleep();
+      powerManager.startDeepSleep(gpio);
+    } else {
+      LOG_ERR("BOOT", "Could not stop storage for sleep");
+      activityManager.requestUpdate(true);
+    }
+    lastInteraction = millis();
+    return;
+  }
+  activityManager.loop(/*isolatedInput=*/true);
+  if (busy) lastInteraction = millis();  // A foreground copy may take minutes.
+  idleDisplayWhileAwake();
+  delay(10);
+}
+
 void loop() {
+  if (isolatedBoot) {
+    loopIsolatedBoot();
+    return;
+  }
   static unsigned long maxLoopDuration = 0;
   const unsigned long loopStartTime = millis();
   static unsigned long lastMemPrint = 0;
+
+#ifndef SIMULATOR
+  // The main task owns calibration. Exclude render-task battery/clock reads
+  // during each short SDK step without blocking input behind a busy renderer.
+  static bool checkBatteryCapacity = true;
+  static bool batteryCalibrationStarted = false;
+  if (checkBatteryCapacity) {
+    RenderLock lock(RenderLock::Mode::Try);
+    if (lock.ownsLock()) {
+      checkBatteryCapacity = powerManager.updateBatteryCalibration();
+      if (!checkBatteryCapacity && batteryCalibrationStarted) activityManager.requestUpdate();
+      batteryCalibrationStarted = checkBatteryCapacity;
+    }
+  }
+#endif
 
   // Keep release suppression in the mapped-input layer in sync with every
   // hardware input frame. A shortcut may open an activity that never queries
@@ -1581,10 +2243,14 @@ void loop() {
   simulatorHomeKeyInput.update();
 #endif
   if (activityManager.requiresExclusiveStorageLoop()) {
-    // Keep the serial endpoint responsive so Inky receives ERR:not_on_home,
-    // while every filesystem/UI/global path remains suspended by the activity.
-    (void)UsbSerialFileTransfer::process(false);
+    // USB Drive owns the USB PHY and raw SD card. Keep the normal serial
+    // transfer handler suspended with the other filesystem users.
     activityManager.loop();
+    idleDisplayWhileAwake();
+#ifdef SIMULATOR
+    // Let storage-handoff smoke checks advance while normal app work is paused.
+    runSimulatorSmokeTestTick();
+#endif
     if (activityManager.preventAutoSleep()) {
       powerManager.setPowerSaving(false);
       delay(10);
@@ -1597,38 +2263,69 @@ void loop() {
     return;
   }
 
+#if FREEINK_DEVICE_PICCO
+  bool slideSwitchChanged = false;
+  {
+    RenderLock lock(RenderLock::Mode::Try);
+    if (lock.ownsLock()) slideSwitchChanged = handleSlideSwitch();
+  }
+#endif
+  if (SETTINGS.darkModeScheduleEnabled) {
+    static unsigned long lastScheduleCheck = 0;
+    const auto now = millis();
+    if (now - lastScheduleCheck >= 5000) {
+      RenderLock lock(RenderLock::Mode::Try);
+      if (lock.ownsLock()) {
+        lastScheduleCheck = now;
+        applyDarkModeSchedule(/*atBoot=*/false);
+      }
+    }
+  }
   if (!buttonShortcutController.isQuickLocked()) {
     halTiltSensor.update(SETTINGS.tiltPageTurn, SETTINGS.tiltPageTurnDirection, SETTINGS.orientation,
-                         activityManager.isReaderActivity());
+                         activityManager.isReaderActivity(), SETTINGS.tiltSensitivity);
   }
 
-  renderer.setFadingFix(SETTINGS.fadingFix);
+  renderer.setFadingFix(SETTINGS.fadingFix && CrossPointSettings::fadingFixSupported());
 
-  if (Serial && millis() - lastMemPrint >= 10000) {
+  // ROM logging works even when Arduino Serial reports no connected listener.
+  if ((Serial || FREEINK_LOG_TRANSPORT == FREEINK_LOG_TRANSPORT_ROM_PRINTF) && millis() - lastMemPrint >= 10000) {
     logMemoryStats("Periodic");
     lastMemPrint = millis();
   }
 
-  if (!buttonShortcutController.isQuickLocked() && UsbSerialFileTransfer::process(activityManager.isHomeActivity()) ==
-                                                       UsbSerialFileTransfer::ProcessResult::ScreenshotRequested) {
+  const auto usbResult = buttonShortcutController.isQuickLocked()
+                             ? UsbSerialFileTransfer::ProcessResult::None
+                             : UsbSerialFileTransfer::process(activityManager.isHomeActivity());
+  if (usbResult == UsbSerialFileTransfer::ProcessResult::ScreenshotRequested) {
+    RenderLock lock;
     const uint32_t bufferSize = display.getBufferSize();
-    logSerial.printf("SCREENSHOT_START:%d\n", bufferSize);
+    logSerial.printf("SCREENSHOT_START:%lu:%u:%u:%u\n", static_cast<unsigned long>(bufferSize),
+                     static_cast<unsigned>(display.getDisplayWidth()),
+                     static_cast<unsigned>(display.getDisplayHeight()),
+                     static_cast<unsigned>(display.getDisplayWidthBytes()));
     uint8_t* buf = display.getFrameBuffer();
-    logSerial.write(buf, bufferSize);
-    logSerial.printf("SCREENSHOT_END\n");
+    // A stalled host can cause a short write. Only mark a complete frame.
+    if (logSerial.write(buf, bufferSize) == bufferSize) {
+      logSerial.printf("SCREENSHOT_END\n");
+    }
   }
 
   // Notify the active activity before global shortcut and gesture routes consume
   // the input and skip its loop() for this frame.
-  const bool userInputReceived = gpio.wasAnyPressed() || gpio.wasAnyReleased()
-#if CROSSINK_APP_CAP_TOUCH
-                                 || gpio.wasTouchActivity()
+  const bool userInputReceived = buttonOrTouchActivity()
+#if FREEINK_DEVICE_PICCO
+                                 || slideSwitchChanged
 #endif
                                  || halTiltSensor.hadActivity();
+  // Match upstream after all input sources have been sampled, before shortcut returns.
+  idleDisplayWhileAwake();
 
   // Check for any user activity (button press or release) or active background work
   static unsigned long lastActivityTime = millis();
-  if (userInputReceived || activityManager.preventAutoSleep()) {
+  const bool transitionWasAborted = storageTransitionAborted.exchange(false, std::memory_order_relaxed);
+  if (userInputReceived || activityManager.preventAutoSleep() || transitionWasAborted ||
+      usbResult == UsbSerialFileTransfer::ProcessResult::SyncActivity) {
     lastActivityTime = millis();         // Reset inactivity timer
     powerManager.setPowerSaving(false);  // Restore normal CPU frequency on user activity
   }
@@ -1660,15 +2357,18 @@ void loop() {
     return;
   }
 
-  const bool touchscreenEscapeHatch =
-      !modalOwnsInput && gpio.hasTouch() && SETTINGS.disableReaderTouchscreen && activityManager.isReaderActivity();
+#if !FREEINK_DEVICE_EEGO_A4
+  const bool touchscreenEscapeHatch = !modalOwnsInput && !buttonShortcutController.isQuickLocked() && gpio.hasTouch() &&
+                                      SETTINGS.disableReaderTouchscreen &&
+                                      (activityManager.isReaderActivity() || deviceUsesGlobalTouchscreenLock());
   const auto sideButtonShortcutResult = buttonShortcutController.updateUpDown(
-      millis(), gpio.isPressed(HalGPIO::BTN_UP), gpio.isPressed(HalGPIO::BTN_DOWN), configuredSideButtonChordAction(),
-      touchscreenEscapeHatch, modalOwnsInput);
+      mappedInputManager.buttonSampleTime(), gpio.isPressed(HalGPIO::BTN_UP), gpio.isPressed(HalGPIO::BTN_DOWN),
+      configuredSideButtonChordAction(), touchscreenEscapeHatch, modalOwnsInput);
   if (dispatchButtonShortcut(sideButtonShortcutResult) || sideButtonShortcutResult.consumeInput) {
     lastActivityTime = millis();
     return;
   }
+#endif
 
   const bool powerPressed = gpio.isPressed(HalGPIO::BTN_POWER);
   const bool chordButtonPressed = gpio.isPressed(HalGPIO::BTN_UP);
@@ -1676,18 +2376,49 @@ void loop() {
                                  gpio.getPowerButtonHeldTime() < SETTINGS.getPowerButtonLongPressDuration();
   const bool quickLockOnShortPower =
       shortPowerRelease && SETTINGS.shortPwrBtn == CrossPointSettings::SHORT_PWRBTN::QUICK_LOCK;
-  const auto shortcutResult =
-      buttonShortcutController.update(millis(), powerPressed, chordButtonPressed, shortPowerRelease,
-                                      quickLockOnShortPower, configuredChordAction(), modalOwnsInput);
+  const auto shortcutResult = buttonShortcutController.update(
+      mappedInputManager.buttonSampleTime(), powerPressed, chordButtonPressed, shortPowerRelease, quickLockOnShortPower,
+      configuredChordAction(), modalOwnsInput);
   if (dispatchButtonShortcut(shortcutResult)) {
     lastActivityTime = millis();
     return;
   }
 
   if (buttonShortcutController.isQuickLocked()) {
+#ifdef SIMULATOR
+    // Let this regression inject the slide-switch touch lock while Quick Lock
+    // is active; ordinary smoke scenarios still wait for unlocked input.
+    if (std::getenv("CROSSINK_SIMULATOR_SMOKE_QUICK_LOCK_TOUCH_RECOVERY")) runSimulatorSmokeTestTick();
+#endif
     const bool longPowerPressed =
         powerPressed && gpio.getPowerButtonHeldTime() >= SETTINGS.getPowerButtonLongPressDuration();
-    if (buttonShortcutController.tryUnlockLongPower(millis(), longPowerPressed)) {
+    if (buttonShortcutController.tryUnlockLongPower(mappedInputManager.buttonSampleTime(), longPowerPressed)) {
+      notifyQuickLockChanged();
+      lastActivityTime = millis();
+      return;
+    }
+    if (buttonShortcutController.tryUnlockSide(
+            mappedInputManager.buttonSampleTime(), mappedInputManager.isPressed(MappedInputManager::Button::Up),
+            mappedInputManager.wasPressed(MappedInputManager::Button::Up),
+            mappedInputManager.wasReleased(MappedInputManager::Button::Up),
+            SETTINGS.sideButtonUpLong != CrossPointSettings::IGNORE,
+            mappedInputManager.isPressed(MappedInputManager::Button::Down),
+            mappedInputManager.wasPressed(MappedInputManager::Button::Down),
+            mappedInputManager.wasReleased(MappedInputManager::Button::Down),
+            SETTINGS.sideButtonDownLong != CrossPointSettings::IGNORE, ReaderUtils::SKIP_HOLD_MS)) {
+      notifyQuickLockChanged();
+      lastActivityTime = millis();
+      return;
+    }
+    if (buttonShortcutController.tryUnlockFront(
+            mappedInputManager.buttonSampleTime(), mappedInputManager.isPressed(MappedInputManager::Button::Left),
+            mappedInputManager.wasPressed(MappedInputManager::Button::Left),
+            mappedInputManager.wasReleased(MappedInputManager::Button::Left),
+            mappedInputManager.isPressed(MappedInputManager::Button::Right),
+            mappedInputManager.wasPressed(MappedInputManager::Button::Right),
+            mappedInputManager.wasReleased(MappedInputManager::Button::Right), ReaderUtils::SKIP_HOLD_MS)) {
+      mappedInputManager.suppressNextFrontRelease(MappedInputManager::Button::Left);
+      mappedInputManager.suppressNextFrontRelease(MappedInputManager::Button::Right);
       notifyQuickLockChanged();
       lastActivityTime = millis();
       return;
@@ -1755,6 +2486,12 @@ void loop() {
     }
   } else if (millis() >= allowSleepAt) {
     const auto powerAction = getPowerButtonAction();
+    const auto* inputActivity = activityManager.inputActivity();
+    // Menus that request Power-as-Confirm own reader-only Power actions.
+    // Keep actions that are available outside the reader (e.g. sleep) global.
+    const bool menuOwnsReaderPower = inputActivity && inputActivity->isBookReaderActivity() &&
+                                     inputActivity->allowPowerAsConfirmInReaderMode() &&
+                                     !isGlobalPowerButtonAction(powerAction);
     if (powerAction == CrossPointSettings::SHORT_PWRBTN::QUICK_LOCK) {
       const bool longPower = gpio.getPowerButtonHeldTime() >= SETTINGS.getPowerButtonLongPressDuration();
       if (handleGlobalPowerButtonAction(powerAction,
@@ -1762,7 +2499,7 @@ void loop() {
         lastActivityTime = millis();
         return;
       }
-    } else if (dispatchShortcutAction(powerAction)) {
+    } else if (!menuOwnsReaderPower && dispatchShortcutAction(powerAction)) {
       lastActivityTime = millis();
       return;
     }
@@ -1793,9 +2530,22 @@ void loop() {
         activityManager.requestUpdate();
       }
       lastBatteryPercent = percent;
+#if FREEINK_DEVICE_PICCO && CROSSINK_BATTERY_DIAG_LOG
+      if (BatteryDiagnosticLog::enabled()) BatteryDiagnosticLog::pollChargeComplete(BoardConfig::ACTIVE.name);
+#endif
     }
+#if FREEINK_DEVICE_PICCO && CROSSINK_BATTERY_DIAG_LOG
+  } else {
+    BatteryDiagnosticLog::noteUsbDisconnected();
+#endif
   }
 
+  // Background delivery must not hold up text entry or wait for a screen
+  // refresh after input was sampled: a stale touch-down can become a false hold.
+  if (!activityManager.isReaderActivity() && !activityManager.hasActivityNamed("KeyboardEntry")) {
+    RenderLock lock(RenderLock::Mode::Try);
+    if (lock.ownsLock()) pluginevents::pollOnline();
+  }
   const unsigned long activityStartTime = millis();
   activityManager.loop();
 #if CROSSINK_APP_CAP_TOUCH
@@ -1804,6 +2554,8 @@ void loop() {
   mappedInputManager.clearDeferredHomeGesture();
 #endif
   const unsigned long activityDuration = millis() - activityStartTime;
+  // A blocking activity (for example an OPDS download) is not idle time.
+  lastActivityTime += activityDuration;
 
 #ifdef SIMULATOR
   runSimulatorSmokeTestTick();
@@ -1821,17 +2573,45 @@ void loop() {
   // Add delay at the end of the loop to prevent tight spinning
   // When an activity requests skip loop delay (e.g., webserver running), use yield() for faster response
   // Otherwise, use longer delay to save power
-  if (activityManager.skipLoopDelay()) {
+  const auto waitForInput = [](const uint32_t timeoutMs) {
+#ifdef SIMULATOR
+    delay(timeoutMs);
+#else
+    // Wake before decoding/debouncing input, without raising the idle clock
+    // or running the whole main loop more often while the device is untouched.
+    if (gpio.waitForInput(timeoutMs)) powerManager.setPowerSaving(false);
+#endif
+  };
+  const uint8_t inputPollDelayMs = activityManager.inputPollDelayMs();
+  bool skipLoopDelay = false;
+  {
+    // Reader scheduling inspects state also owned by the render task. Never wait
+    // here: the input loop must stay available while a page is being rendered.
+    RenderLock lock(RenderLock::Mode::Try);
+    if (!lock.ownsLock()) {
+      // Continue polling at the activity's rate while its screen is drawn.
+      waitForInput(inputPollDelayMs);
+      return;
+    }
+    skipLoopDelay = activityManager.skipLoopDelay();
+  }
+  if (skipLoopDelay) {
     powerManager.setPowerSaving(false);  // Make sure we're at full performance when skipLoopDelay is requested
     yield();                             // Give FreeRTOS a chance to run tasks, but return immediately
   } else {
     if (millis() - lastActivityTime >= HalPowerManager::IDLE_POWER_SAVING_MS) {
       // If we've been inactive for a while, increase the delay to save power
       powerManager.setPowerSaving(true);  // Lower CPU frequency after extended inactivity
-      delay(50);
+#if FREEINK_DEVICE_EEGO_A4
+      // The A4's GSLX680 is polled, not an input-wake source. A short
+      // capacitive Home tap can start and end inside the normal 50 ms wait.
+      waitForInput(16);
+#else
+      waitForInput(50);
+#endif
     } else {
       // Short delay to prevent tight loop while still being responsive
-      delay(10);
+      waitForInput(inputPollDelayMs);
     }
   }
 }

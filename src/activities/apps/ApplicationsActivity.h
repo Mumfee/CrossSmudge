@@ -97,10 +97,11 @@ class ApplicationsActivity : public Activity {
         [this](int index) { return visibleApps[index].name.c_str(); },
         [this](int index) { return visibleApps[index].icon; });
 
-    // Overlay custom 32x32 raw icons ONLY for packages with UIIcon::None
+    // Overlay custom 32x32 raw icons ONLY for packages with UIIcon::None.
+    // The page must match drawButtonMenu's, or the icons land on the wrong rows.
     const int rowStep = metrics.menuRowHeight + metrics.menuSpacing;
-    const int pageItems = std::max(1, (menuHeight + metrics.menuSpacing) / rowStep);
-    const int pageStartIndex = (selectedIndex / pageItems) * pageItems;
+    const int pageItems = GUI.buttonMenuIconRowsPerPage(menuHeight);
+    const int pageStartIndex = pageItems > 0 ? (std::max(0, selectedIndex) / pageItems) * pageItems : 0;
 
     for (int i = pageStartIndex; i < appCount && i < pageStartIndex + pageItems; ++i) {
       if (visibleApps[i].icon == UIIcon::None && visibleApps[i].hasIcon) {

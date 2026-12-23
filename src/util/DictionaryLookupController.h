@@ -1,5 +1,5 @@
 #pragma once
-#if CROSSSMUDGE_APP_CAP_TOUCH
+#if CROSSINK_APP_CAP_TOUCH
 #include <FreeInkApp.h>
 #include <FreeInkUIGfxRenderer.h>
 #endif
@@ -66,7 +66,7 @@ class DictionaryLookupController {
   // Start a lookup. Transitions Idle → LookingUp and notifies the shared
   // background worker.
   // If recordHistory is true (default), adds the word to lookup history on success.
-  void startLookup(const std::string& word, bool recordHistory = true);
+  void startLookup(const std::string& word, bool recordHistory = true, bool allowFallback = true);
 
   // Like startLookup but marks the result as Suggestion (word came from fuzzy suggestions list).
   void startLookupAsSuggestion(const std::string& word);
@@ -95,6 +95,8 @@ class DictionaryLookupController {
   // Lets a definition view avoid redrawing stale content while a replacement
   // dictionary lookup is resolving in the background.
   bool isLookingUp() const { return state == LookupState::LookingUp; }
+  // Treat an external Home-key press like Back without starting another lookup.
+  void requestBack();
 
   // Definition modals render lookup progress inside their existing frame so a
   // chained lookup does not dirty reader pixels outside the modal.
@@ -131,7 +133,7 @@ class DictionaryLookupController {
   bool canCreateClipping() const { return allowCreateClipping_; }
 
  private:
-#if CROSSSMUDGE_APP_CAP_TOUCH || CROSSINK_APP_CAP_TOUCH
+#if CROSSINK_APP_CAP_TOUCH
   using AltFormUiApp = freeink::ui::FreeInkApp<3, 1>;
   static constexpr freeink::ui::ActionId ACTION_ALT_FORM_NO = 1;
   static constexpr freeink::ui::ActionId ACTION_ALT_FORM_YES = 2;
@@ -147,7 +149,7 @@ class DictionaryLookupController {
   Activity& owner;
   const std::string& cachePath;
 
-#if CROSSSMUDGE_APP_CAP_TOUCH
+#if CROSSINK_APP_CAP_TOUCH
   freeink::ui::GfxRendererTarget altFormUiTarget;
   AltFormUiApp altFormUiApp;
   bool altFormUiReady = false;
@@ -157,6 +159,7 @@ class DictionaryLookupController {
   FoundStatus foundStatus = FoundStatus::Direct;
   bool nextIsSuggestion = false;
   bool lookupMatchedStem = false;
+  bool allowFallback_ = true;
   bool recordHistory_ = true;
   bool lookupToastEnabled_ = true;
   bool fullScreenChildWasShown_ = false;
@@ -167,7 +170,8 @@ class DictionaryLookupController {
   std::string lookupWord;
   std::string foundWord;
   DictLocation foundLocation;
-  std::string altFormWord;
+  bool searchingAltForms_ = false;
+  bool hasAltForms_ = false;
 
   // CLEANUP: on Auto-only commit, delete only this line (threshold/cache/method below drive Auto mode — keep)
   static constexpr uint32_t AUTO_POPUP_CSPT_ENTRY_THRESHOLD = 50000;

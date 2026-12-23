@@ -9,11 +9,9 @@ OtaUpdater::OtaUpdaterError OtaUpdater::installUpdate(ProgressCallback, void*, s
 #include <Arduino.h>
 #include <HalStorage.h>
 #include <Logging.h>
-#include <Memory.h>
 #include <ReleaseJsonParser.h>
 #include <strings.h>
 
-#include <algorithm>
 #include <cstring>
 #include <utility>
 
@@ -22,20 +20,19 @@ OtaUpdater::OtaUpdaterError OtaUpdater::installUpdate(ProgressCallback, void*, s
 #include "OtaUpdater.h"
 #include "esp_http_client.h"
 #include "esp_ota_ops.h"
-#include "mbedtls/sha256.h"
 #include "network/HttpDownloader.h"
 #include "network/WifiPowerSaveGuard.h"
 
 namespace {
-#ifndef CROSSSMUDGE_OTA_RELEASE_URL
-#define CROSSSMUDGE_OTA_RELEASE_URL "https://api.github.com/repos/Mumfee/CrossSmudge/releases/latest"
+#ifndef CROSSINK_OTA_RELEASE_URL
+#define CROSSINK_OTA_RELEASE_URL "https://api.github.com/repos/Mumfee/CrossSmudge/releases/latest"
 #endif
 
-constexpr char latestReleaseUrl[] = CROSSSMUDGE_OTA_RELEASE_URL;
+constexpr char latestReleaseUrl[] = CROSSINK_OTA_RELEASE_URL;
 
-#ifdef CROSSSMUDGE_FIRMWARE_DEVICE_TYPE
-constexpr char firmwareAssetStem[] = "firmware-" CROSSSMUDGE_FIRMWARE_DEVICE_TYPE;
-constexpr char firmwareAssetName[] = "firmware-" CROSSSMUDGE_FIRMWARE_DEVICE_TYPE ".bin";
+#ifdef CROSSINK_FIRMWARE_DEVICE_TYPE
+constexpr char firmwareAssetStem[] = "firmware-" CROSSINK_FIRMWARE_DEVICE_TYPE;
+constexpr char firmwareAssetName[] = "firmware-" CROSSINK_FIRMWARE_DEVICE_TYPE ".bin";
 #else
 constexpr char firmwareAssetStem[] = "firmware";
 constexpr char firmwareAssetName[] = "firmware.bin";
@@ -44,7 +41,6 @@ constexpr char firmwareAssetName[] = "firmware.bin";
 constexpr char binSuffix[] = ".bin";
 constexpr size_t VERSION_SEGMENT_COUNT = 4;
 constexpr size_t OTA_PROGRESS_UPDATE_BYTES = 64 * 1024;
-constexpr size_t OTA_HASH_CHUNK = 4096;
 constexpr char OTA_STAGE_DIR[] = "/.crosspoint";
 constexpr char OTA_STAGE_PATH[] = "/.crosspoint/ota-update.bin";
 
@@ -213,62 +209,6 @@ void notifyOtaProgress(OtaInstallContext* ctx, const bool force) {
   }
 }
 
-enum class StagedHashResult {
-  OK,
-  OPEN_FAIL,
-  OOM,
-  READ_FAIL,
-  MISMATCH,
-};
-
-// The OTA manifest digest covers the entire staged file, while
-// validateImageFile() checks the ESP image's own integrity trailer. Keep both
-// checks: the manifest pins the downloaded release before the flasher can
-// erase the destination partition.
-StagedHashResult verifyStagedHash(HalFile& file, const char* expectedHex, size_t* stagedSize) {
-  if (!file.seek(0)) {
-    LOG_ERR("OTA", "Failed to seek staged firmware before hashing");
-    return StagedHashResult::READ_FAIL;
-  }
-
-  const size_t size = file.fileSize();
-  if (stagedSize != nullptr) *stagedSize = size;
-
-  // One 4 KiB buffer is required to hash the file without a whole-image
-  // allocation; it is released before the firmware flasher allocates its own
-  // chunk buffer.
-  auto buffer = makeUniqueNoThrow<uint8_t[]>(OTA_HASH_CHUNK);
-  if (!buffer) {
-    LOG_ERR("OTA", "OOM hashing staged firmware (%zu-byte buffer)", OTA_HASH_CHUNK);
-    return StagedHashResult::OOM;
-  }
-
-  mbedtls_sha256_context shaCtx;
-  mbedtls_sha256_init(&shaCtx);
-  mbedtls_sha256_starts(&shaCtx, /*is224=*/0);
-  size_t remaining = size;
-  while (remaining > 0) {
-    const size_t want = std::min(remaining, OTA_HASH_CHUNK);
-    const int read = file.read(buffer.get(), want);
-    if (read <= 0 || static_cast<size_t>(read) != want) {
-      LOG_ERR("OTA", "Failed hashing staged firmware after %zu/%zu bytes", size - remaining, size);
-      mbedtls_sha256_free(&shaCtx);
-      return StagedHashResult::READ_FAIL;
-    }
-    mbedtls_sha256_update(&shaCtx, buffer.get(), want);
-    remaining -= want;
-  }
-
-  uint8_t digest[32];
-  mbedtls_sha256_finish(&shaCtx, digest);
-  mbedtls_sha256_free(&shaCtx);
-  if (!file.seek(0)) {
-    LOG_ERR("OTA", "Failed to rewind staged firmware after hashing");
-    return StagedHashResult::READ_FAIL;
-  }
-  return sha256Matches(digest, expectedHex) ? StagedHashResult::OK : StagedHashResult::MISMATCH;
-}
-
 }  // namespace
 
 OtaUpdater::OtaUpdaterError OtaUpdater::checkForUpdate() {
@@ -299,7 +239,7 @@ OtaUpdater::OtaUpdaterError OtaUpdater::checkForUpdate() {
   };
 
   totalBytesReceived = 0;
-  LOG_DBG("OTA", "Checking for update (current: %s)", CROSSSMUDGE_VERSION);
+  LOG_DBG("OTA", "Checking for update (current: %s)", AppVersion::version());
 
   esp_http_client_handle_t client_handle = esp_http_client_init(&client_config);
   if (!client_handle) {
@@ -307,7 +247,7 @@ OtaUpdater::OtaUpdaterError OtaUpdater::checkForUpdate() {
     return INTERNAL_UPDATE_ERROR;
   }
 
-  esp_err = esp_http_client_set_header(client_handle, "User-Agent", "CrossSmudge-ESP32-" CROSSSMUDGE_VERSION);
+  esp_err = esp_http_client_set_header(client_handle, "User-Agent", AppVersion::userAgent());
   if (esp_err != ESP_OK) {
     LOG_ERR("OTA", "esp_http_client_set_header Failed : %s", esp_err_to_name(esp_err));
     esp_http_client_cleanup(client_handle);
@@ -356,12 +296,12 @@ OtaUpdater::OtaUpdaterError OtaUpdater::checkForUpdate() {
 }
 
 bool OtaUpdater::isUpdateNewer() const {
-  if (!updateAvailable || latestVersion.empty() || latestVersion == CROSSSMUDGE_VERSION) {
+  if (!updateAvailable || latestVersion.empty() || latestVersion == AppVersion::version()) {
     return false;
   }
 
-  const int comparison = compareVersions(latestVersion.c_str(), CROSSSMUDGE_VERSION);
-  LOG_DBG("OTA", "Version comparison latest=%s current=%s result=%d", latestVersion.c_str(), CROSSSMUDGE_VERSION,
+  const int comparison = compareVersions(latestVersion.c_str(), AppVersion::version());
+  LOG_DBG("OTA", "Version comparison latest=%s current=%s result=%d", latestVersion.c_str(), AppVersion::version(),
           comparison);
   return comparison > 0;
 }
@@ -394,7 +334,7 @@ OtaUpdater::OtaUpdaterError OtaUpdater::installUpdate(ProgressCallback onProgres
   processedSize = 0;
 
   const esp_partition_t* updatePartition = esp_ota_get_next_update_partition(nullptr);
-  if (updatePartition == nullptr) {
+  if (updatePartition == nullptr || updatePartition == esp_ota_get_running_partition()) {
     LOG_ERR("OTA", "No OTA update partition found");
     return INTERNAL_UPDATE_ERROR;
   }
@@ -425,19 +365,8 @@ OtaUpdater::OtaUpdaterError OtaUpdater::installUpdate(ProgressCallback onProgres
   }
   Storage.remove(OTA_STAGE_PATH);
 
-  // Remove a previous partial download before measuring free space. Some SD
-  // transports cannot report capacity; in that case let the download surface
-  // its actual I/O failure instead of reporting a false card-full error.
-  if (otaSize > 0) {
-    const uint64_t totalBytes = Storage.totalBytes();
-    const uint64_t usedBytes = Storage.usedBytes();
-    const uint64_t freeBytes = totalBytes > usedBytes ? totalBytes - usedBytes : 0;
-    if (totalBytes > 0 && freeBytes < otaSize) {
-      LOG_ERR("OTA", "Insufficient SD space for OTA: free=%llu required=%zu",
-              static_cast<unsigned long long>(freeBytes), otaSize);
-      return SD_CARD_FULL_ERROR;
-    }
-  }
+  // Avoid a whole-card free-space scan on the loop task. The staging download
+  // checks writes; only a complete, validated image can reach the flash step.
 
   HttpDownloader::DownloadOptions downloadOptions;
   downloadOptions.shouldCancel = isCancellationRequested;
@@ -476,31 +405,8 @@ OtaUpdater::OtaUpdaterError OtaUpdater::installUpdate(ProgressCallback onProgres
     return INTERNAL_UPDATE_ERROR;
   }
 
-  size_t stagedSize = stagedFile.fileSize();
-  if (hasManifestSha256) {
-    const StagedHashResult hashResult = verifyStagedHash(stagedFile, otaSha256.c_str(), &stagedSize);
-    if (hashResult == StagedHashResult::MISMATCH) {
-      LOG_ERR("OTA", "Firmware sha256 mismatch: expected=%s", otaSha256.c_str());
-      stagedFile.close();
-      Storage.remove(OTA_STAGE_PATH);
-      return HASH_MISMATCH_ERROR;
-    }
-    if (hashResult != StagedHashResult::OK) {
-      stagedFile.close();
-      Storage.remove(OTA_STAGE_PATH);
-      return hashResult == StagedHashResult::OOM ? OOM_ERROR : INTERNAL_UPDATE_ERROR;
-    }
-    LOG_INF("OTA", "Firmware sha256 verified");
-  }
-
-  if (otaSize > 0 && stagedSize != otaSize) {
-    LOG_ERR("OTA", "Firmware size mismatch: got %zu, expected %zu", stagedSize, otaSize);
-    stagedFile.close();
-    Storage.remove(OTA_STAGE_PATH);
-    return INTERNAL_UPDATE_ERROR;
-  }
-
-  const auto validationResult = firmware_flash::validateOpenImageFile(stagedFile, updatePartition->size);
+  firmware_flash::ValidatedImage image;
+  const auto validationResult = firmware_flash::validateOpenImageFile(stagedFile, updatePartition->size, image);
   if (validationResult != firmware_flash::Result::OK) {
     LOG_ERR("OTA", "Staged firmware validation failed: %s", firmware_flash::resultName(validationResult));
     stagedFile.close();
@@ -509,9 +415,26 @@ OtaUpdater::OtaUpdaterError OtaUpdater::installUpdate(ProgressCallback onProgres
         validationResult == firmware_flash::Result::WRONG_BOARD) {
       return WRONG_DEVICE_ERROR;
     }
+    if (validationResult == firmware_flash::Result::BAD_SHA || validationResult == firmware_flash::Result::BAD_CHECKSUM)
+      return HASH_MISMATCH_ERROR;
     return validationResult == firmware_flash::Result::OOM ? OOM_ERROR : INTERNAL_UPDATE_ERROR;
   }
 
+  const size_t stagedSize = image.size;
+  if (otaSize > 0 && stagedSize != otaSize) {
+    LOG_ERR("OTA", "Firmware size mismatch: got %zu, expected %zu", stagedSize, otaSize);
+    stagedFile.close();
+    Storage.remove(OTA_STAGE_PATH);
+    return INTERNAL_UPDATE_ERROR;
+  }
+
+  // Pin the very same digest the flasher checks against the inactive slot.
+  if (hasManifestSha256 && !sha256Matches(image.sha256, otaSha256.c_str())) {
+    LOG_ERR("OTA", "Staged firmware did not match the release manifest");
+    stagedFile.close();
+    Storage.remove(OTA_STAGE_PATH);
+    return HASH_MISMATCH_ERROR;
+  }
   // This call is the first operation that can erase/write the OTA partition.
   // The file passed all checks immediately above, including the board tag.
   if (stagingWork == 0) stagingWork = stagedSize;
@@ -519,7 +442,7 @@ OtaUpdater::OtaUpdaterError OtaUpdater::installUpdate(ProgressCallback onProgres
   totalSize = stagingWork + stagedSize;
   installCtx.totalSize = totalSize;
   const auto flashResult = firmware_flash::flashValidatedFile(
-      stagedFile,
+      stagedFile, image,
       [](const size_t written, const size_t total, void* context) {
         auto* install = static_cast<OtaInstallContext*>(context);
         const size_t stagingBytes = install->totalSize > total ? install->totalSize - total : 0;
@@ -531,6 +454,7 @@ OtaUpdater::OtaUpdaterError OtaUpdater::installUpdate(ProgressCallback onProgres
   Storage.remove(OTA_STAGE_PATH);
   if (flashResult != firmware_flash::Result::OK) {
     LOG_ERR("OTA", "Firmware flash failed: %s", firmware_flash::resultName(flashResult));
+    if (flashResult == firmware_flash::Result::BAD_SHA) return HASH_MISMATCH_ERROR;
     return flashResult == firmware_flash::Result::OOM ? OOM_ERROR : INTERNAL_UPDATE_ERROR;
   }
 

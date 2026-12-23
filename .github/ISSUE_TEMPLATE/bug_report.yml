@@ -6,7 +6,7 @@ body:
   - type: markdown
     attributes:
       value: |
-        Thanks for taking the time to report this bug! Please fill out the details below. If you have a feature request, please use the [Discussions](https://github.com/uxjulia/CrossSmudge/discussions/categories/ideas) feature so that issues focuses only on immediate bugs.
+        Thanks for taking the time to report this bug! Please fill out the details below. If you have a feature request, please use the [Discussions](https://github.com/Mumfee/CrossSmudge/discussions/categories/ideas) feature so that issues focuses only on immediate bugs.
 
   - type: dropdown
     id: device-type
@@ -20,6 +20,8 @@ body:
         - X4 Pro
         - X4 Classic
         - Seeed Sticky
+        - Eego A4/A4 Lite
+        - BOOX Picco
     validations:
       required: true
 

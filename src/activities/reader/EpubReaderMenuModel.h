@@ -3,6 +3,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 
 enum class EpubReaderMenuAction : uint8_t {
   SELECT_CHAPTER,
@@ -21,6 +22,7 @@ enum class EpubReaderMenuAction : uint8_t {
   DELETE_CACHE,
   RESET_READING_PACE,
   READING_STATS,
+  TOGGLE_BOOK_STATS_TRACKING,
   TOGGLE_COMPLETED,
   READER_OPTIONS,
   CONTROLS_OPTIONS,
@@ -33,13 +35,18 @@ enum class EpubReaderMenuAction : uint8_t {
   LOOKUP_HISTORY,
   SET_BOOK_DICTIONARY,
   STATUS_BAR_SETTINGS,
+  RESET_BOOK_READER_SETTINGS,
+  SET_BOOK_READER_SETTINGS_AS_DEFAULT,
 };
 
 enum class ReaderDrawerTab : uint8_t { Font = 0, Layout = 1, More = 2, Location = 3, Settings = 4, Count };
 
 constexpr size_t READER_DRAWER_TAB_COUNT = static_cast<size_t>(ReaderDrawerTab::Count);
-constexpr uint16_t READER_AUTO_PAGE_TURN_MIN_SECONDS = 5;
-constexpr uint16_t READER_AUTO_PAGE_TURN_MAX_SECONDS = 120;
+constexpr ReaderDrawerTab adjacentReaderDrawerTab(const ReaderDrawerTab tab, const bool forward) {
+  const size_t current = static_cast<size_t>(tab);
+  return static_cast<ReaderDrawerTab>((current + (forward ? 1 : READER_DRAWER_TAB_COUNT - 1)) %
+                                      READER_DRAWER_TAB_COUNT);
+}
 
 enum class ReaderDrawerPane : uint8_t {
   Root = 0,
@@ -54,15 +61,50 @@ enum class ReaderDrawerPane : uint8_t {
   Dictionary,
   DictionaryFont,
   EnumOptions,
+  TtfRendering,
+  CharacterSpacing,
 };
+
+enum class ReaderButtonSliderInput : uint8_t { Next, Previous, Confirm, Back };
+enum class ReaderButtonSliderAction : uint8_t { None, Increase, Decrease, LeavePane };
+
+struct ReaderButtonSliderState {
+  uint8_t focus = 0;
+  bool editing = false;
+};
+
+constexpr ReaderButtonSliderAction readerButtonSliderInput(ReaderButtonSliderState& state,
+                                                           const ReaderButtonSliderInput input) {
+  if (input == ReaderButtonSliderInput::Back) {
+    if (state.editing) {
+      state.editing = false;
+      return ReaderButtonSliderAction::None;
+    }
+    return ReaderButtonSliderAction::LeavePane;
+  }
+  if (input == ReaderButtonSliderInput::Confirm) {
+    state.editing = !state.editing;
+    return ReaderButtonSliderAction::None;
+  }
+  if (state.editing) {
+    return input == ReaderButtonSliderInput::Next ? ReaderButtonSliderAction::Increase
+                                                  : ReaderButtonSliderAction::Decrease;
+  }
+  state.focus = input == ReaderButtonSliderInput::Next ? 1 : 0;
+  return ReaderButtonSliderAction::None;
+}
 
 enum class ReaderDrawerCatalogItem : uint8_t {
   ReaderFont,
+  TtfRendering,
   DictionaryFont,
   Spacing,
   TextAa,
+  TwoToneTextAa,
+  TextDarkness,
   Focus,
   GuideDots,
+  RuledLines,
   Margins,
   Orientation,
   Alignment,
@@ -71,6 +113,7 @@ enum class ReaderDrawerCatalogItem : uint8_t {
   ExtraSpacing,
   ForceIndents,
   EmbeddedStyle,
+  PublisherFonts,
   Images,
   SelectChapter,
   GoToPercent,
@@ -97,8 +140,24 @@ enum class ReaderDrawerCatalogItem : uint8_t {
   AutoPageTurn,
   FontFamily,
   FontSize,
+  CharacterSpacing,
   DictionaryFontFamily,
   DictionaryFontSize,
+  TtfHinting,
+  TtfRaster,
+  TtfInterpreter,
+  TtfWeight,
+  TtfSlant,
+  TtfStemDarkening,
+  TtfReset,
+  ResetBookReaderSettings,
+  ReadingStats,
+  TrackBookStats,
+  SyncProgress,
+  NearbyPositionSync,
+  SendNearbyBook,
+  BookWordHoldAction,
+  SetBookReaderSettingsAsDefault,
 };
 
 struct ReaderDrawerAvailability {
@@ -108,10 +167,14 @@ struct ReaderDrawerAvailability {
   bool hasClippings = false;
   bool showReadingPaceReset = false;
   bool hasStablePageNumbers = false;
+  bool buttonDevice = false;
+  bool globalStatsEnabled = true;
+  bool bookStatsEnabled = true;
+  bool hasBookReaderOverrides = false;
 };
 
 struct ReaderDrawerTabCatalog {
-  std::array<ReaderDrawerCatalogItem, 12> items{};
+  std::array<ReaderDrawerCatalogItem, 13> items{};
   uint8_t count = 0;
 
   constexpr void add(const ReaderDrawerCatalogItem item) { items[count++] = item; }
@@ -123,11 +186,19 @@ constexpr ReaderDrawerCatalog makeReaderDrawerCatalog(const ReaderDrawerAvailabi
   ReaderDrawerCatalog catalog{};
   auto& font = catalog[static_cast<size_t>(ReaderDrawerTab::Font)];
   font.add(ReaderDrawerCatalogItem::ReaderFont);
+#if CROSSINK_SCALABLE_FONTS
+  font.add(ReaderDrawerCatalogItem::PublisherFonts);
+#endif
   font.add(ReaderDrawerCatalogItem::DictionaryFont);
   font.add(ReaderDrawerCatalogItem::Spacing);
   font.add(ReaderDrawerCatalogItem::TextAa);
+#if FREEINK_DEVICE_EEGO_A4
+  font.add(ReaderDrawerCatalogItem::TwoToneTextAa);
+#endif
+  font.add(ReaderDrawerCatalogItem::TextDarkness);
   font.add(ReaderDrawerCatalogItem::Focus);
   font.add(ReaderDrawerCatalogItem::GuideDots);
+  font.add(ReaderDrawerCatalogItem::RuledLines);
 
   auto& layout = catalog[static_cast<size_t>(ReaderDrawerTab::Layout)];
   layout.add(ReaderDrawerCatalogItem::Margins);
@@ -149,6 +220,8 @@ constexpr ReaderDrawerCatalog makeReaderDrawerCatalog(const ReaderDrawerAvailabi
   more.add(ReaderDrawerCatalogItem::GoToPercent);
   if (available.hasStablePageNumbers) more.add(ReaderDrawerCatalogItem::GoToStablePage);
   more.add(ReaderDrawerCatalogItem::AutoPageTurn);
+  if (available.buttonDevice && available.globalStatsEnabled && available.bookStatsEnabled)
+    more.add(ReaderDrawerCatalogItem::ReadingStats);
   if (available.hasFootnotes) more.add(ReaderDrawerCatalogItem::Footnotes);
 
   auto& location = catalog[static_cast<size_t>(ReaderDrawerTab::Location)];
@@ -159,34 +232,60 @@ constexpr ReaderDrawerCatalog makeReaderDrawerCatalog(const ReaderDrawerAvailabi
   }
   location.add(ReaderDrawerCatalogItem::SaveClipping);
   if (available.hasClippings) location.add(ReaderDrawerCatalogItem::ViewClippings);
+  if (available.buttonDevice) {
+    location.add(ReaderDrawerCatalogItem::SyncProgress);
+    location.add(ReaderDrawerCatalogItem::NearbyPositionSync);
+    location.add(ReaderDrawerCatalogItem::SendNearbyBook);
+  }
   location.add(ReaderDrawerCatalogItem::Screenshot);
   location.add(ReaderDrawerCatalogItem::DisplayQr);
 
   auto& settings = catalog[static_cast<size_t>(ReaderDrawerTab::Settings)];
   settings.add(ReaderDrawerCatalogItem::StatusBar);
   settings.add(ReaderDrawerCatalogItem::Controls);
+#if CROSSINK_APP_CAP_TOUCH
+  if (!available.buttonDevice) settings.add(ReaderDrawerCatalogItem::BookWordHoldAction);
+#endif
   settings.add(ReaderDrawerCatalogItem::BookDictionary);
   settings.add(ReaderDrawerCatalogItem::RenderMode);
   settings.add(ReaderDrawerCatalogItem::IndexingMethod);
   settings.add(ReaderDrawerCatalogItem::ToggleCompleted);
+  if (available.globalStatsEnabled) settings.add(ReaderDrawerCatalogItem::TrackBookStats);
   if (available.showReadingPaceReset) settings.add(ReaderDrawerCatalogItem::ResetReadingPace);
   settings.add(ReaderDrawerCatalogItem::DeleteCache);
-  settings.add(ReaderDrawerCatalogItem::DeleteStats);
+  if (available.globalStatsEnabled && available.bookStatsEnabled) settings.add(ReaderDrawerCatalogItem::DeleteStats);
+  settings.add(ReaderDrawerCatalogItem::ResetBookReaderSettings);
+  if (available.hasBookReaderOverrides) settings.add(ReaderDrawerCatalogItem::SetBookReaderSettingsAsDefault);
   return catalog;
 }
 
-constexpr bool shouldReopenTouchReaderDrawer(const bool reopenDrawer, const bool hasTouchHardware) {
-  return reopenDrawer && hasTouchHardware;
+constexpr bool readerDrawerStepChangesSettings(const ReaderDrawerPane pane) {
+  return pane == ReaderDrawerPane::CharacterSpacing || pane == ReaderDrawerPane::Spacing ||
+         pane == ReaderDrawerPane::Margins || pane == ReaderDrawerPane::AutoPageTurn;
 }
 
-constexpr bool readerDrawerStepChangesSettings(const ReaderDrawerPane pane) {
-  return pane == ReaderDrawerPane::Spacing || pane == ReaderDrawerPane::Margins ||
-         pane == ReaderDrawerPane::AutoPageTurn;
+constexpr bool readerDrawerPreviewsEnum(const ReaderDrawerCatalogItem row) {
+  return row == ReaderDrawerCatalogItem::FontSize || row == ReaderDrawerCatalogItem::Alignment ||
+         row == ReaderDrawerCatalogItem::RuledLines;
+}
+
+// Only settings with an existing live text preview reserve sample space.
+constexpr bool readerDrawerShowsSamplePreview(const ReaderDrawerPane pane, const ReaderDrawerTab tab,
+                                              const ReaderDrawerCatalogItem option) {
+  return (pane == ReaderDrawerPane::Root && tab == ReaderDrawerTab::Font) || pane == ReaderDrawerPane::ReaderFont ||
+         pane == ReaderDrawerPane::FontFamily || pane == ReaderDrawerPane::CharacterSpacing ||
+         pane == ReaderDrawerPane::Spacing || pane == ReaderDrawerPane::Margins ||
+         (pane == ReaderDrawerPane::EnumOptions && readerDrawerPreviewsEnum(option));
 }
 
 constexpr bool readerDrawerSliderPreviewsText(const ReaderDrawerPane pane) {
-  return pane == ReaderDrawerPane::Spacing || pane == ReaderDrawerPane::Margins;
+  return pane == ReaderDrawerPane::CharacterSpacing || pane == ReaderDrawerPane::Spacing ||
+         pane == ReaderDrawerPane::Margins;
 }
+
+// A landscape body is too short to stack a readable sample above the controls,
+// so every preview pane puts the sample in a full-height column beside them.
+constexpr bool readerDrawerSamplePreviewBesideControls(const bool landscape) { return landscape; }
 
 constexpr bool shouldRenderReaderDrawerAntiAliasing(const bool previewRendered, const bool textAntiAliasing,
                                                     const bool foregroundBlack) {
@@ -199,6 +298,11 @@ constexpr bool shouldRenderReaderDrawerAntiAliasing(const bool previewRendered, 
 constexpr bool readerDrawerNeedsTallLandscapeSheet(const ReaderDrawerPane pane) {
   return readerDrawerSliderPreviewsText(pane) || pane == ReaderDrawerPane::Percent ||
          pane == ReaderDrawerPane::StablePage;
+}
+
+constexpr bool readerDrawerNeedsExternalBackdrop(const bool previewDirty, const bool previewModelValid,
+                                                 const bool activeFontChanged) {
+  return !previewDirty || (!previewModelValid && !activeFontChanged);
 }
 
 constexpr bool isReaderDrawerRowFocused(const bool buttonFocusActive, const int16_t selectedIndex,
@@ -229,6 +333,12 @@ struct ReaderDrawerState {
   int16_t pendingFontIndex = -1;
 };
 
+inline ReaderDrawerState initialReaderDrawerState(const bool hasTouchHardware) {
+  ReaderDrawerState state;
+  state.tab = hasTouchHardware ? ReaderDrawerTab::Font : ReaderDrawerTab::More;
+  return state;
+}
+
 inline void restoreReaderDrawerScroll(ReaderDrawerState& state, const int16_t scrollPosition) {
   if (state.pane == ReaderDrawerPane::Root) {
     state.rootTopIndex[static_cast<size_t>(state.tab)] = scrollPosition;
@@ -243,11 +353,15 @@ struct ReaderSettingsDraft {
   std::array<char, 64> sdFontFamilyName{};
   uint8_t lineHeightPercent = 0;
   uint8_t wordSpacing = 0;
+  uint8_t characterSpacing = 5;
   uint8_t screenMarginVertical = 0;
   uint8_t screenMarginHorizontal = 0;
   uint8_t orientation = 0;
   uint8_t paragraphAlignment = 0;
   uint8_t textAntiAliasing = 0;
+  uint8_t twoToneTextAA = 0;
+  uint8_t textDarkness = 0;
+  uint8_t ruledLines = 0;
   uint8_t focusReadingEnabled = 0;
   uint8_t guideReadingEnabled = 0;
   uint8_t hyphenationEnabled = 0;
@@ -255,10 +369,25 @@ struct ReaderSettingsDraft {
   uint8_t extraParagraphSpacing = 0;
   uint8_t forceParagraphIndents = 0;
   uint8_t embeddedStyle = 0;
+  uint8_t publisherFonts = 0;
   uint8_t imageRendering = 0;
+  uint8_t imageGrayscale = 1;
   uint8_t epubRenderMode = 0;
   uint8_t indexingMethod = 0;
 };
+
+inline void restoreReaderDraftFont(ReaderSettingsDraft& draft, const ReaderSettingsDraft& lastGood) {
+  draft.fontFamily = lastGood.fontFamily;
+  draft.readerFontPointSize = lastGood.readerFontPointSize;
+  draft.sdFontFamilyName = lastGood.sdFontFamilyName;
+}
+
+// A size picked from the installed family can be applied when the book resumes,
+// even if the drawer lacked enough memory to draw its optional sample.
+inline void restoreUnpreviewedSdFamily(ReaderSettingsDraft& draft, const ReaderSettingsDraft& lastGood) {
+  if (draft.sdFontFamilyName[0] && std::strcmp(draft.sdFontFamilyName.data(), lastGood.sdFontFamilyName.data()) != 0)
+    restoreReaderDraftFont(draft, lastGood);
+}
 
 enum class ReaderSettingsChangeMask : uint8_t {
   None = 0,

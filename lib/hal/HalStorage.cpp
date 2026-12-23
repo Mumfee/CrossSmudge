@@ -6,6 +6,7 @@
 #include <HalClock.h>
 #include <Logging.h>
 #include <SDCardManager.h>
+#include <esp_heap_caps.h>
 #if FREEINK_CAP_USB_MSC
 #include <UsbMassStorage.h>
 #endif
@@ -14,6 +15,7 @@
 #include <cstdlib>
 #include <new>
 
+#include "HalFileWriteAnchor.h"
 #include "HalSpiBus.h"
 
 #define SDCard SDCardManager::getInstance()
@@ -28,6 +30,18 @@ class HalStorage::UsbDriveContext {
 #endif
 
 namespace {
+constexpr char chargingReserve[] = "/.crosspoint/charging_reserve.tmp";
+constexpr uint32_t chargingReserveBytes = 1024 * 1024;
+
+// Access under StorageLock. Only the charging task contributes to this result.
+struct OptionalWrites {
+  TaskHandle_t owner = nullptr;
+  uint64_t written = 0;
+  bool reserved = false;
+  bool failed = false;
+  bool active() const { return owner && owner == xTaskGetCurrentTaskHandle(); }
+} optionalWrites;
+
 constexpr uint16_t kFallbackYear = 2024;
 constexpr uint8_t kFallbackMonth = 1;
 constexpr uint8_t kFallbackDay = 1;
@@ -128,24 +142,54 @@ HalStorage::HalStorage()
 
 HalStorage::~HalStorage() = default;
 
+class HalStorage::StorageLock {
+ public:
+  StorageLock() : spiLock() { xSemaphoreTake(HalStorage::getInstance().storageMutex, portMAX_DELAY); }
+  ~StorageLock() { xSemaphoreGive(HalStorage::getInstance().storageMutex); }
+
+ private:
+  HalSpiBus::Lock spiLock;
+};
+
 // begin() and ready() are only called from setup, no need to acquire mutex for them
 
 bool HalStorage::begin() {
   HalSpiBus::Lock spiLock;
-  return SDCard.begin();
+  const bool mounted = SDCard.ready();
+  if (!SDCard.begin()) return false;
+  if (!mounted && SDCard.exists(chargingReserve) && !SDCard.remove(chargingReserve))
+    LOG_ERR("CHG", "Could not release interrupted SD reservation");
+  return true;
+}
+
+HalStorage::StartupError HalStorage::startupError() const {
+  switch (SDCard.startupError()) {
+    case SDCardManager::StartupError::None:
+      return StartupError::None;
+    case SDCardManager::StartupError::CardNotDetected:
+      return StartupError::CardNotDetected;
+    case SDCardManager::StartupError::CardCommunicationFailure:
+      return StartupError::CardCommunicationFailure;
+    case SDCardManager::StartupError::VolumeMountFailed:
+      return StartupError::VolumeMountFailed;
+    case SDCardManager::StartupError::Unknown:
+    default:
+      return StartupError::Unknown;
+  }
 }
 
 bool HalStorage::ready() const { return SDCard.ready(); }
 
 bool HalStorage::beginUsbDrive() {
-#if FREEINK_CAP_USB_MSC && FREEINK_SD_SDMMC
+#if FREEINK_CAP_USB_MSC
+  StorageLock lock;
   if (!usbDriveContext) {
     LOG_ERR("USB", "USB Drive context allocation failed");
     return false;
   }
   auto* const blockDevice = SDCard.detachFilesystemForRawAccess();
   if (!blockDevice) {
-    LOG_ERR("USB", "USB Drive requires a mounted SDMMC filesystem");
+    LOG_ERR("USB", "USB Drive requires a mounted SD filesystem");
     return false;
   }
   if (!usbDriveContext->massStorage.begin(blockDevice)) {
@@ -165,6 +209,7 @@ bool HalStorage::beginUsbDrive() {
 
 bool HalStorage::disconnectUsbDriveHost() {
 #if FREEINK_CAP_USB_MSC
+  StorageLock lock;
   return usbDriveContext && usbDriveContext->massStorage.disconnectHost();
 #else
   return false;
@@ -173,20 +218,25 @@ bool HalStorage::disconnectUsbDriveHost() {
 
 bool HalStorage::usbDriveHostSuspended() const {
 #if FREEINK_CAP_USB_MSC
+  StorageLock lock;
   return usbDriveContext && usbDriveContext->massStorage.hostSuspended();
 #else
   return false;
 #endif
 }
 
-void HalStorage::endUsbDrive() {
+bool HalStorage::endUsbDrive() {
 #if FREEINK_CAP_USB_MSC
-  if (usbDriveContext) usbDriveContext->massStorage.end();
+  StorageLock lock;
+  return !usbDriveContext || usbDriveContext->massStorage.end();
+#else
+  return true;
 #endif
 }
 
 UsbDriveState HalStorage::usbDriveState() const {
 #if FREEINK_CAP_USB_MSC
+  StorageLock lock;
   if (!usbDriveContext) return UsbDriveState::Unsupported;
   switch (usbDriveContext->massStorage.state()) {
     case freeink::UsbMassStorageState::WaitingForHost:
@@ -210,22 +260,54 @@ UsbDriveState HalStorage::usbDriveState() const {
 
 // For the rest of the methods, we acquire the mutex to ensure thread safety
 
-class HalStorage::StorageLock {
- public:
-  StorageLock() : spiLock() { xSemaphoreTake(HalStorage::getInstance().storageMutex, portMAX_DELAY); }
-  ~StorageLock() { xSemaphoreGive(HalStorage::getInstance().storageMutex); }
-
- private:
-  HalSpiBus::Lock spiLock;
-};
-
 #define HAL_STORAGE_WRAPPED_CALL(method, ...) \
   HalStorage::StorageLock lock;               \
   return SDCard.method(__VA_ARGS__);
 
-void HalStorage::shutdown() {
+bool HalStorage::shutdown() {
   StorageLock lock;
-  SDCard.shutdown();
+  return SDCard.shutdown();
+}
+
+bool HalStorage::syncFilesystem() {
+  StorageLock lock;
+  return SDCard.syncFilesystem();
+}
+
+void HalStorage::beginOptionalWrites() {
+  StorageLock lock;
+  optionalWrites = {};
+  optionalWrites.owner = xTaskGetCurrentTaskHandle();
+}
+bool HalStorage::canStartOptionalWrite() {
+  StorageLock lock;
+  if (!optionalWrites.active() || optionalWrites.failed) return false;
+  if (optionalWrites.reserved) return true;
+  // Allocate clusters without writing 1 MiB of filler. The allocation itself
+  // proves the reserve exists on both FAT and exFAT, even on a nearly full card.
+  auto reserve = SDCard.open(chargingReserve, O_CREAT | O_EXCL | O_WRONLY);
+  const bool created = bool(reserve);
+  const bool allocated = created && reserve.preAllocate(chargingReserveBytes);
+  const bool closed = !created || reserve.close();
+  if (allocated && closed) {
+    optionalWrites.reserved = true;
+    return true;
+  }
+  if (created) SDCard.remove(chargingReserve);
+  optionalWrites.failed = true;
+  LOG_ERR("CHG", "Could not reserve space on SD");
+  return false;
+}
+bool HalStorage::optionalWritesFailed() {
+  StorageLock lock;
+  return optionalWrites.active() && optionalWrites.failed;
+}
+uint64_t HalStorage::endOptionalWrites() {
+  StorageLock lock;
+  if (optionalWrites.reserved && !SDCard.remove(chargingReserve)) LOG_ERR("CHG", "Could not release SD reservation");
+  const auto written = optionalWrites.written;
+  optionalWrites = {};
+  return written;
 }
 
 uint64_t HalStorage::totalBytes() const { return SDCard.sdTotalBytes(); }
@@ -246,11 +328,45 @@ size_t HalStorage::readFileToBuffer(const char* path, char* buffer, size_t buffe
   HAL_STORAGE_WRAPPED_CALL(readFileToBuffer, path, buffer, bufferSize, maxBytes);
 }
 
-bool HalStorage::writeFile(const char* path, const String& content) {
-  HAL_STORAGE_WRAPPED_CALL(writeFile, path, content);
+bool HalStorage::readFileToString(const char* moduleName, const std::string& path, size_t cap, std::string& out) {
+  out.clear();
+  HalFile file;
+  if (!openFileForRead(moduleName, path, file)) return false;
+  const size_t size = file.fileSize();
+  if (file.isDirectory() || size > cap || heap_caps_get_largest_free_block(MALLOC_CAP_8BIT) < size + 512) {
+    LOG_ERR(moduleName, "File too large or unreadable: %s", path.c_str());
+    file.close();
+    return false;
+  }
+  out.resize(size);
+  const bool readOk = size == 0 || file.read(out.data(), size) == static_cast<int>(size);
+  const bool closeOk = file.close();
+  if (!readOk || !closeOk) {
+    LOG_ERR(moduleName, "Could not read file: %s", path.c_str());
+    out.clear();
+    return false;
+  }
+  return true;
 }
 
-bool HalStorage::ensureDirectoryExists(const char* path) { HAL_STORAGE_WRAPPED_CALL(ensureDirectoryExists, path); }
+bool HalStorage::writeFile(const char* path, const String& content) {
+  StorageLock lock;
+  const bool ok = SDCard.writeFile(path, content);
+  if (optionalWrites.active()) {
+    if (ok)
+      optionalWrites.written += content.length();
+    else
+      optionalWrites.failed = true;
+  }
+  return ok;
+}
+
+bool HalStorage::ensureDirectoryExists(const char* path) {
+  StorageLock lock;
+  const bool ok = SDCard.ensureDirectoryExists(path);
+  if (!ok && optionalWrites.active()) optionalWrites.failed = true;
+  return ok;
+}
 
 void HalStorage::installDateTimeCallback(const uint8_t* utcOffsetQuarterHoursBiased) {
   if (!halClock.isAvailable()) return;
@@ -261,8 +377,18 @@ void HalStorage::installDateTimeCallback(const uint8_t* utcOffsetQuarterHoursBia
 
 class HalFile::Impl {
  public:
-  Impl(FsFile&& fsFile) : file(std::move(fsFile)) {}
+  Impl(FsFile&& fsFile, const bool anchorFirstWrite = false)
+      : file(std::move(fsFile)),
+        firstWriteAnchorPending(anchorFirstWrite),
+        growthCheckpointsEnabled(anchorFirstWrite) {}
   FsFile file;
+  // Persist the first allocation before a bulk writer can extend the chain.
+  bool firstWriteAnchorPending = false;
+  // Bound later uncommitted chain growth for new files, without syncing each byte.
+  bool growthCheckpointsEnabled = false;
+  // Never let a later retry or close make a failed checkpoint look successful.
+  bool writeCheckpointFailed = false;
+  size_t bytesSinceSync = 0;
 };
 
 void HalFile::ImplDeleter::operator()(Impl* const impl) const {
@@ -300,15 +426,21 @@ HalFile& HalFile::operator=(HalFile&& other) {
 
 HalFile HalStorage::open(const char* path, const oflag_t oflag) {
   FsFile fsFile;
+  bool anchorFirstWrite = false;
   {
     StorageLock lock;  // ensure thread safety for the duration of this function
     fsFile = SDCard.open(path, oflag);
+    if (!fsFile && (oflag & O_CREAT) && optionalWrites.active()) optionalWrites.failed = true;
+    if (fsFile) {
+      const bool writable = (oflag & (O_WRONLY | O_RDWR)) != 0;
+      anchorFirstWrite = hal_file_write_anchor::required(writable, fsFile.size());
+    }
   }
   if (!fsFile) {
     return HalFile();
   }
   void* const storage = HalFile::allocateImplStorage();
-  HalFile::ImplPtr impl(storage ? ::new (storage) HalFile::Impl(std::move(fsFile)) : nullptr);
+  HalFile::ImplPtr impl(storage ? ::new (storage) HalFile::Impl(std::move(fsFile), anchorFirstWrite) : nullptr);
   if (!impl) {
     LOG_ERR("SD", "OOM: HalFile wrapper for %s (%u free, %u max alloc)", path, ESP.getFreeHeap(),
             ESP.getMaxAllocHeap());
@@ -321,16 +453,34 @@ HalFile HalStorage::open(const char* path, const oflag_t oflag) {
   return HalFile(std::move(impl));
 }
 
-bool HalStorage::mkdir(const char* path, const bool pFlag) { HAL_STORAGE_WRAPPED_CALL(mkdir, path, pFlag); }
+bool HalStorage::mkdir(const char* path, const bool pFlag) {
+  StorageLock lock;
+  const bool ok = SDCard.mkdir(path, pFlag);
+  if (!ok && optionalWrites.active() && !SDCard.exists(path)) optionalWrites.failed = true;
+  return ok;
+}
 
 bool HalStorage::exists(const char* path) { HAL_STORAGE_WRAPPED_CALL(exists, path); }
 
-bool HalStorage::remove(const char* path) { HAL_STORAGE_WRAPPED_CALL(remove, path); }
+bool HalStorage::remove(const char* path) {
+  StorageLock lock;
+  const bool ok = SDCard.remove(path);
+  if (!ok && optionalWrites.active() && SDCard.exists(path)) optionalWrites.failed = true;
+  return ok;
+}
 bool HalStorage::rename(const char* oldPath, const char* newPath) {
-  HAL_STORAGE_WRAPPED_CALL(rename, oldPath, newPath);
+  StorageLock lock;
+  const bool ok = SDCard.rename(oldPath, newPath);
+  if (!ok && optionalWrites.active()) optionalWrites.failed = true;
+  return ok;
 }
 
-bool HalStorage::rmdir(const char* path) { HAL_STORAGE_WRAPPED_CALL(rmdir, path); }
+bool HalStorage::rmdir(const char* path) {
+  StorageLock lock;
+  const bool ok = SDCard.rmdir(path);
+  if (!ok && optionalWrites.active() && SDCard.exists(path)) optionalWrites.failed = true;
+  return ok;
+}
 
 bool HalStorage::openFileForRead(const char* moduleName, const char* path, HalFile& file) {
   file.close();
@@ -371,12 +521,13 @@ bool HalStorage::openFileForWrite(const char* moduleName, const char* path, HalF
   {
     StorageLock lock;  // ensure thread safety for the duration of this function
     ok = SDCard.openFileForWrite(moduleName, path, fsFile);
+    if (!ok && optionalWrites.active()) optionalWrites.failed = true;
   }
   if (!ok) {
     return false;
   }
   void* const storage = HalFile::allocateImplStorage();
-  HalFile::ImplPtr impl(storage ? ::new (storage) HalFile::Impl(std::move(fsFile)) : nullptr);
+  HalFile::ImplPtr impl(storage ? ::new (storage) HalFile::Impl(std::move(fsFile), true) : nullptr);
   if (!impl) {
     LOG_ERR(moduleName, "OOM: HalFile write wrapper for %s (%u free, %u max alloc)", path, ESP.getFreeHeap(),
             ESP.getMaxAllocHeap());
@@ -454,17 +605,77 @@ size_t HalFile::getName(char* name, size_t len) { HAL_FILE_WRAPPED_CALL(getName,
 size_t HalFile::size() { HAL_FILE_FORWARD_CALL(size, ); }              // already thread-safe, no need to wrap
 size_t HalFile::fileSize() { HAL_FILE_FORWARD_CALL(fileSize, ); }      // already thread-safe, no need to wrap
 uint64_t HalFile::fileSize64() { HAL_FILE_FORWARD_CALL(fileSize, ); }  // already thread-safe, no need to wrap
+uint32_t HalFile::creationTime() {
+  HalStorage::StorageLock lock;
+  assert(impl != nullptr);
+  uint16_t date = 0;
+  uint16_t time = 0;
+  if (!impl->file.getCreateDateTime(&date, &time) || date == 0) return 0;
+  return (static_cast<uint32_t>(date) << 16) | time;
+}
+uint32_t HalFile::modificationTime() {
+  HalStorage::StorageLock lock;
+  assert(impl != nullptr);
+  uint16_t date = 0;
+  uint16_t time = 0;
+  if (!impl->file.getModifyDateTime(&date, &time) || date == 0) return 0;
+  return (static_cast<uint32_t>(date) << 16) | time;
+}
 bool HalFile::seek(size_t pos) { HAL_FILE_WRAPPED_CALL(seekSet, pos); }
 bool HalFile::seek64(uint64_t pos) { HAL_FILE_WRAPPED_CALL(seekSet, pos); }
 bool HalFile::seekCur(int64_t offset) { HAL_FILE_WRAPPED_CALL(seekCur, offset); }
 bool HalFile::seekSet(size_t offset) { HAL_FILE_WRAPPED_CALL(seekSet, offset); }
 int HalFile::available() const { HAL_FILE_WRAPPED_CALL(available, ); }
 size_t HalFile::position() const { HAL_FILE_WRAPPED_CALL(position, ); }
+HalFile::DirectoryPosition HalFile::directoryPosition() const {
+  HalStorage::StorageLock lock;
+  assert(impl != nullptr && impl->file.isDir());
+  fspos_t position{};
+  impl->file.fgetpos(&position);
+  return {position.position, position.cluster, impl->file.firstCluster()};
+}
+bool HalFile::seekDirectoryPosition(const DirectoryPosition& position) {
+  HalStorage::StorageLock lock;
+  if (!impl || !impl->file.isDir() || impl->file.firstCluster() != position.firstCluster) return false;
+  fspos_t saved{};
+  saved.position = position.offset;
+  saved.cluster = position.cluster;
+  impl->file.fsetpos(&saved);
+  return true;
+}
 int HalFile::read(void* buf, size_t count) { HAL_FILE_WRAPPED_CALL(read, buf, count); }
 int HalFile::read() { HAL_FILE_WRAPPED_CALL(read, ); }
-size_t HalFile::write(const void* buf, size_t count) { HAL_FILE_WRAPPED_CALL(write, buf, count); }
-size_t HalFile::write(uint8_t b) { HAL_FILE_WRAPPED_CALL(write, b); }
-bool HalFile::sync() { HAL_FILE_WRAPPED_CALL(sync, ); }
+size_t HalFile::write(const void* buf, size_t count) {
+  HalStorage::StorageLock lock;
+  assert(impl != nullptr);
+  const bool limited = optionalWrites.active();
+  const bool alreadyFailed = impl->writeCheckpointFailed;
+  const size_t written =
+      hal_file_write_anchor::write(impl->file, impl->firstWriteAnchorPending, impl->growthCheckpointsEnabled,
+                                   impl->writeCheckpointFailed, impl->bytesSinceSync, buf, count);
+  if (!alreadyFailed && impl->writeCheckpointFailed) {
+    LOG_ERR("SD", "Could not checkpoint initial file allocation");
+  }
+  if (limited) {
+    optionalWrites.written += written;
+    if (written != count || impl->writeCheckpointFailed) optionalWrites.failed = true;
+  }
+  return written;
+}
+size_t HalFile::write(const uint8_t b) { return write(static_cast<const void*>(&b), 1); }
+bool HalFile::sync() {
+  HalStorage::StorageLock lock;
+  assert(impl != nullptr);
+  if (impl->writeCheckpointFailed) return false;
+  const bool synced = impl->file.sync();
+  if (synced) {
+    impl->bytesSinceSync = 0;
+  } else if (impl->growthCheckpointsEnabled) {
+    impl->writeCheckpointFailed = true;
+  }
+  if (!synced && optionalWrites.active()) optionalWrites.failed = true;
+  return synced;
+}
 bool HalFile::rename(const char* newPath) { HAL_FILE_WRAPPED_CALL(rename, newPath); }
 bool HalFile::isDirectory() const { HAL_FILE_FORWARD_CALL(isDirectory, ); }  // already thread-safe, no need to wrap
 void HalFile::rewindDirectory() {
@@ -479,7 +690,10 @@ void HalFile::rewindDirectory() {
 bool HalFile::close() {
   if (!impl) return true;
   HalStorage::StorageLock lock;
-  const bool ok = impl->file.close();
+  const bool writeOk = !impl->writeCheckpointFailed;
+  const bool fileClosed = impl->file.close();
+  const bool ok = writeOk && fileClosed;
+  if (!ok && optionalWrites.active()) optionalWrites.failed = true;
   impl.reset();
   allocationFailed_ = false;
   iterationFailed_ = false;

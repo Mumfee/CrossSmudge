@@ -17,8 +17,16 @@
 #include "util/LookupHistory.h"
 #include "util/WordSelectNavigator.h"
 
+struct Rect;
+
 class DictionaryDefinitionActivity final : public Activity {
+#ifdef SIMULATOR
+  friend struct ScreenCalibrationSmokeTest;
+  friend struct DictionaryPagingSmokeTest;
+  friend struct ClippingSelectionSmokeTest;
+#endif
  public:
+  bool usesMenuButtonOrientation() const override { return false; }
   using BackgroundRenderFn = void (*)(void* context);
 
   // showLookupButton=true:
@@ -60,6 +68,7 @@ class DictionaryDefinitionActivity final : public Activity {
   void onEnter() override;
   void onExit() override;
   void loop() override;
+  bool handleHomeGesture() override;
   void render(RenderLock&&) override;
 
  private:
@@ -77,6 +86,7 @@ class DictionaryDefinitionActivity final : public Activity {
   LookupChain::Entry pendingBack_{};
   bool chainBackNavInProgress = false;
   bool dictionarySwitchLookupInProgress = false;
+  void navigateBack();
   bool exitAllOnBackRelease_ = false;
   // The reader activity beneath this modal owns the page and outlives us. A
   // small callback lets it redraw that page without retaining a second 48 KB
@@ -135,6 +145,7 @@ class DictionaryDefinitionActivity final : public Activity {
   int currentPage = 0;
   int linesPerPage = 0;
   int totalPages = 0;
+  DictionaryDefinitionSource definitionSource_;
   uint32_t definitionOffset_ = 0;
   uint32_t definitionSize_ = 0;
   bool definitionIsHtml_ = false;
@@ -185,7 +196,7 @@ class DictionaryDefinitionActivity final : public Activity {
   // the same bounded storage only if the user enters definition word-select.
   std::unique_ptr<WordSelectNavigator::HighlightSnapshotStorage> ownedHighlightSnapshotStorage_;
   DictionaryLookupController controller;
-#if CROSSSMUDGE_APP_CAP_TOUCH
+#if CROSSINK_APP_CAP_TOUCH
   bool touchDragLookup_ = false;
   bool touchDictionaryLookupHandled_ = false;
 #endif
@@ -209,18 +220,22 @@ class DictionaryDefinitionActivity final : public Activity {
   void collectDefinitionAdvanceText(const char* text, EpdFontFamily::Style style);
   static void collectSpanForAdvances(void* ctx, const StyledSpan& span);
   void extractWordsFromLayout();
-  void openDictionarySwitch();
-#if CROSSSMUDGE_APP_CAP_TOUCH
+  void openDictionarySwitch(const std::string& displayedDictionary = {});
+#if CROSSINK_APP_CAP_TOUCH
   bool showTouchDictionarySwitch() const;
   bool dictionarySwitchButtonContains(int x, int y) const;
   bool dictionaryCreateClippingButtonContains(int x, int y) const;
   bool modalContains(int x, int y) const;
 #endif
+  int dictionaryTitleHeight() const;
+  Rect definitionHeaderRect() const;
+#if CROSSINK_APP_CAP_TOUCH
+  Rect closeButtonRect() const;
+#endif
   int dictionaryFooterHeight() const;
   bool hasModalBackground() const { return backgroundContext_ && backgroundRender_; }
   void sizeModalForCurrentPage();
   void drawModalFrame() const;
-  int getMixedWidth(std::vector<IpaTextSpan>& ipaRuns, const char* text, EpdFontFamily::Style style);
   bool definitionTextNeedsApproximation(const char* text) const;
   std::string approximateDefinitionText(const char* text, bool inEtymologyTree) const;
   bool shouldApproximateDefinitionCodepoint(uint32_t cp) const;

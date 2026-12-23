@@ -56,6 +56,9 @@ function showNotification(message, type = "info") {
     document.body.appendChild(notification);
   }
 
+  clearTimeout(notification.hideTimer);
+  clearTimeout(notification.removeTimer);
+
   // Set styles based on type
   const styles = {
     success: "background-color: #27ae60;",
@@ -71,10 +74,10 @@ function showNotification(message, type = "info") {
   notification.style.transform = "translateX(0)";
 
   // Auto-hide after 5 seconds
-  setTimeout(() => {
+  notification.hideTimer = setTimeout(() => {
     notification.style.opacity = "0";
     notification.style.transform = "translateX(100%)";
-    setTimeout(() => {
+    notification.removeTimer = setTimeout(() => {
       if (notification.parentNode) {
         notification.parentNode.removeChild(notification);
       }
@@ -90,24 +93,59 @@ function formatFileSize(bytes) {
   return parseFloat((bytes / Math.pow(k, i)).toFixed(2)).toLocaleString() + " " + sizes[i];
 }
 
+// Maps each modal overlay id to its Escape/Cancel-button close function.
+// Click-outside uses closeUploadModal (a no-op mid-upload) to avoid
+// accidentally aborting an in-progress upload from a stray outside click.
+const MODAL_CANCEL_FNS = {
+  uploadModal: handleCancelUploadModal,
+  folderModal: closeFolderModal,
+  deleteModal: closeDeleteModal,
+  renameModal: closeRenameModal,
+  moveModal: closeMoveModal,
+  imagePreviewModal: closeImagePreview,
+};
+const MODAL_OUTSIDE_CLICK_FNS = { ...MODAL_CANCEL_FNS, uploadModal: closeUploadModal };
+
 async function hydrate() {
   // Fetch CrossSmudge version
-  fetchVersion();
+  ensureDeviceStatus();
 
-  // Close modals when clicking overlay - call proper cleanup functions
+  // Dismiss only clicks that also began on the backdrop (CrossPoint #3931).
   document.querySelectorAll(".modal-overlay").forEach(function (overlay) {
+    let clickTarget = null;
+    overlay.addEventListener("mousedown", function (e) {
+      clickTarget = e.target;
+    });
     overlay.addEventListener("click", function (e) {
-      if (e.target === overlay) {
-        // Call the appropriate close function for each modal to ensure cleanup
-        if (overlay.id === "uploadModal") return closeUploadModal();
-        if (overlay.id === "folderModal") return closeFolderModal();
-        if (overlay.id === "deleteModal") return closeDeleteModal();
-        if (overlay.id === "renameModal") return closeRenameModal();
-        if (overlay.id === "moveModal") return closeMoveModal();
-        if (overlay.id === "imagePreviewModal") return closeImagePreview();
-        overlay.classList.remove("open");
+      const clickedBackdrop = clickTarget === overlay && e.target === overlay;
+      clickTarget = null;
+      if (clickedBackdrop) {
+        const closeFn = MODAL_OUTSIDE_CLICK_FNS[overlay.id];
+        if (closeFn) return closeFn();
+        overlay.close();
       }
     });
+  });
+
+  document.querySelectorAll("dialog.modal-overlay").forEach((modal) => {
+    modal.addEventListener("cancel", (event) => {
+      event.preventDefault();
+      MODAL_CANCEL_FNS[modal.id]();
+    });
+  });
+
+  // Enter confirms the rename/move text inputs
+  document.getElementById("renameNewName").addEventListener("keydown", (e) => {
+    if (e.key === "Enter" && !e.repeat && !e.isComposing) {
+      e.preventDefault();
+      confirmRename();
+    }
+  });
+  document.getElementById("moveDestPath").addEventListener("keydown", (e) => {
+    if (e.key === "Enter" && !e.repeat && !e.isComposing) {
+      e.preventDefault();
+      confirmMove();
+    }
   });
 
   const breadcrumbs = document.getElementById("directory-breadcrumbs");
@@ -158,6 +196,58 @@ async function hydrate() {
   document.getElementById("folder-summary").innerHTML =
     `${folderCount} ${folderLabel}, ${fileCount} ${fileLabel}, ${formatFileSize(totalSize)}`;
 
+  listedFiles = files;
+  renderFileTable();
+}
+
+// Column sort; null key keeps the default folders, EPUBs, then name order
+let listedFiles = [];
+let fileSort = { key: null, dir: 1 };
+try {
+  const saved = JSON.parse(sessionStorage.getItem("fileSort"));
+  if (saved && ["name", "size"].includes(saved.key) && [1, -1].includes(saved.dir)) fileSort = saved;
+} catch (e) {}
+
+function compareFiles(a, b) {
+  // Folders always first; size sorting keeps their names alphabetical
+  if (a.isDirectory !== b.isDirectory) return a.isDirectory ? -1 : 1;
+  const key = fileSort.key;
+  if (a.isDirectory && key !== "name") return a.name.localeCompare(b.name);
+  if (!key) {
+    if (a.isEpub !== b.isEpub) return a.isEpub ? -1 : 1;
+    return a.name.localeCompare(b.name);
+  }
+  const diff = key === "name" ? a.name.localeCompare(b.name) : (a[key] || 0) - (b[key] || 0);
+  return (diff || a.name.localeCompare(b.name)) * fileSort.dir;
+}
+
+function sortHeader(key, label) {
+  const arrow = fileSort.key === key ? (fileSort.dir > 0 ? " ▲" : " ▼") : "";
+  const order = fileSort.key === key ? (fileSort.dir > 0 ? "ascending" : "descending") : "none";
+  return `<th aria-sort="${order}"><button class="sort-button" data-sort="${key}">${label}${arrow}</button></th>`;
+}
+
+function setFileSort(key) {
+  if (!["name", "size"].includes(key)) return;
+  const selected = new Set([...document.querySelectorAll(".select-item:checked")].map((cb) => cb.dataset.path));
+  fileSort = { key, dir: fileSort.key === key ? -fileSort.dir : 1 };
+  try {
+    sessionStorage.setItem("fileSort", JSON.stringify(fileSort));
+  } catch (e) {}
+  renderFileTable();
+  const checkboxes = [...document.querySelectorAll(".select-item")];
+  checkboxes.forEach((cb) => (cb.checked = selected.has(cb.dataset.path)));
+  const master = document.getElementById("selectAllCheckbox");
+  if (master) {
+    master.checked = checkboxes.length > 0 && checkboxes.every((cb) => cb.checked);
+    master.indeterminate = !master.checked && checkboxes.some((cb) => cb.checked);
+  }
+  document.querySelector(`[data-sort="${key}"]`)?.focus();
+}
+
+function renderFileTable() {
+  const files = listedFiles;
+  const fileTable = document.getElementById("file-table");
   if (files.length === 0) {
     fileTable.innerHTML = '<div class="no-files">This folder is empty</div>';
   } else {
@@ -165,16 +255,9 @@ async function hydrate() {
 
     // Add select-all checkbox column
     fileTableContent +=
-      '<tr><th style="width:40px"><input type="checkbox" id="selectAllCheckbox" onchange="toggleSelectAll(this)"></th><th>Name</th><th>Type</th><th>Size</th><th class="actions-col">Actions</th></tr>';
+      `<tr><th style="width:40px"><input type="checkbox" id="selectAllCheckbox" onchange="toggleSelectAll(this)"></th>${sortHeader("name", "Name")}<th>Type</th>${sortHeader("size", "Size")}<th class="actions-col">Actions</th></tr>`;
 
-    const sortedFiles = files.sort((a, b) => {
-      // Directories first, then epub files, then other files, alphabetically within each group
-      if (a.isDirectory && !b.isDirectory) return -1;
-      if (!a.isDirectory && b.isDirectory) return 1;
-      if (a.isEpub && !b.isEpub) return -1;
-      if (!a.isEpub && b.isEpub) return 1;
-      return a.name.localeCompare(b.name);
-    });
+    const sortedFiles = files.slice().sort(compareFiles);
 
     sortedFiles.forEach((file) => {
       if (file.isDirectory) {
@@ -188,7 +271,7 @@ async function hydrate() {
         fileTableContent += `<td><span class="file-icon">📁</span><a href="/files?path=${encodeURIComponent(folderPath)}" class="folder-link">${escapeHtml(file.name)}</a></td>`;
         fileTableContent += '<td><span class="folder-badge">FOLDER</span></td>';
         fileTableContent += "<td>-</td>";
-        fileTableContent += `<td class="actions-col"><div class="action-icon-group"><button class="delete-btn file-action-btn" data-action="delete" data-name="${escapeHtml(file.name)}" data-path="${encodeURIComponent(folderPath)}" data-is-folder="true" title="Delete folder">🗑️</button></div></td>`;
+        fileTableContent += `<td class="actions-col"><div class="action-icon-group"><button class="delete-btn file-action-btn" data-action="delete" data-name="${escapeHtml(file.name)}" data-path="${encodeURIComponent(folderPath)}" data-is-folder="true" title="Delete Folder">🗑️</button></div></td>`;
         fileTableContent += "</tr>";
       } else {
         let filePath = currentPath;
@@ -211,9 +294,9 @@ async function hydrate() {
           : `<td>${escapeHtml(file.name.split(".").pop().toUpperCase())}</td>`;
         fileTableContent += `<td>${formatFileSize(file.size)}</td>`;
         fileTableContent += `<td class="actions-col"><div class="action-icon-group">`;
-        fileTableContent += `<button class="move-btn file-action-btn" data-action="move" data-name="${escapeHtml(file.name)}" data-path="${encodeURIComponent(filePath)}" title="Move file">📂</button>`;
-        fileTableContent += `<button class="rename-btn file-action-btn" data-action="rename" data-name="${escapeHtml(file.name)}" data-path="${encodeURIComponent(filePath)}" title="Rename file">✏️</button>`;
-        fileTableContent += `<button class="delete-btn file-action-btn" data-action="delete" data-name="${escapeHtml(file.name)}" data-path="${encodeURIComponent(filePath)}" data-is-folder="false" title="Delete file">🗑️</button>`;
+        fileTableContent += `<button class="move-btn file-action-btn" data-action="move" data-name="${escapeHtml(file.name)}" data-path="${encodeURIComponent(filePath)}" title="Move File">📂</button>`;
+        fileTableContent += `<button class="rename-btn file-action-btn" data-action="rename" data-name="${escapeHtml(file.name)}" data-path="${encodeURIComponent(filePath)}" title="Rename File">✏️</button>`;
+        fileTableContent += `<button class="delete-btn file-action-btn" data-action="delete" data-name="${escapeHtml(file.name)}" data-path="${encodeURIComponent(filePath)}" data-is-folder="false" title="Delete File">🗑️</button>`;
         fileTableContent += `</div></td>`;
         fileTableContent += "</tr>";
       }
@@ -221,6 +304,9 @@ async function hydrate() {
 
     fileTableContent += "</table>";
     fileTable.innerHTML = fileTableContent;
+    fileTable.querySelectorAll("[data-sort]").forEach((button) => {
+      button.addEventListener("click", () => setFileSort(button.dataset.sort));
+    });
     fileTable.querySelectorAll(".file-action-btn").forEach((button) => {
       button.addEventListener("click", handleFileActionClick);
     });
@@ -235,18 +321,66 @@ function downloadUrl(filePath) {
   return `/download?path=${encodeURIComponent(filePath)}`;
 }
 
-function openImagePreview(url, name) {
+function openWebModal(id) {
+  const modal = document.getElementById(id);
+  if (!modal.open) modal.showModal();
+}
+
+function closeWebModal(id) {
+  const modal = document.getElementById(id);
+  if (modal.open) modal.close();
+}
+
+function openImagePreview(link) {
+  const url = link.getAttribute("href");
+  const name = link.textContent;
+  const links = previewLinks();
+  const row = link.closest("tr");
+  const info = [`${links.indexOf(link) + 1} / ${links.length}`, row.cells[3].textContent];
+  const meta = document.getElementById("imagePreviewMeta");
+  meta.textContent = info.join(" · ");
   const img = document.getElementById("imagePreviewImg");
   document.getElementById("imagePreviewName").textContent = name;
+  // Browsers keep showing the previous image until the new one arrives
+  img.style.opacity = 0;
+  img.onload = img.onerror = (e) => {
+    img.style.opacity = "";
+    if (e.type !== "load") return;
+    info.splice(1, 0, `${img.naturalWidth} × ${img.naturalHeight}`);
+    meta.textContent = info.join(" · ");
+  };
   img.src = url;
   img.alt = name;
   document.getElementById("imagePreviewDownload").href = url;
-  document.getElementById("imagePreviewModal").classList.add("open");
+  document.getElementById("imagePreviewNav").classList.toggle("single", links.length < 2);
+  openWebModal("imagePreviewModal");
+}
+
+// Image navigation is independent of the file-dialog shortcuts.
+document.addEventListener("keydown", (e) => {
+  if (e.repeat || e.isComposing || (e.key !== "ArrowLeft" && e.key !== "ArrowRight")) return;
+  if (!document.getElementById("imagePreviewModal").open) return;
+  e.preventDefault();
+  stepImagePreview(e.key === "ArrowLeft" ? -1 : 1);
+});
+
+// Only image rows get .image-preview-link (isImageFile); wraps at the ends.
+function previewLinks() {
+  return [...document.querySelectorAll("#file-table .image-preview-link")];
+}
+
+function stepImagePreview(dir) {
+  const links = previewLinks();
+  const current = document.getElementById("imagePreviewDownload").getAttribute("href");
+  const i = links.findIndex((l) => l.getAttribute("href") === current);
+  if (i >= 0 && links.length > 1) openImagePreview(links[(i + dir + links.length) % links.length]);
 }
 
 function closeImagePreview() {
-  document.getElementById("imagePreviewModal").classList.remove("open");
-  document.getElementById("imagePreviewImg").src = "";
+  closeWebModal("imagePreviewModal");
+  const img = document.getElementById("imagePreviewImg");
+  img.onload = img.onerror = null;
+  img.removeAttribute("src");
 }
 
 function handleFileActionClick(event) {
@@ -281,7 +415,7 @@ function openUploadModal() {
   if (logContainer) logContainer.innerHTML = "";
 
   document.getElementById("uploadPathDisplay").textContent = currentPath === "/" ? "/ 🏠" : currentPath;
-  document.getElementById("uploadModal").classList.add("open");
+  openWebModal("uploadModal");
 }
 
 function handleCancelUploadModal() {
@@ -324,7 +458,7 @@ function closeUploadModal() {
   if (isUploadInProgress) {
     return;
   }
-  document.getElementById("uploadModal").classList.remove("open");
+  closeWebModal("uploadModal");
   const fileInput = document.getElementById("fileInput");
   fileInput.value = "";
   fileInput.classList.remove("has-files");
@@ -842,7 +976,7 @@ async function showImagePicker(file) {
   // Check if JSZip is available
   if (typeof JSZip === "undefined") {
     console.error("JSZip not loaded");
-    alert("JSZip library not available. Conversion will proceed without image picker.");
+    showWebAlert("JSZip library not available. Conversion will proceed without image picker.");
     startConversionWithImageStates();
     return;
   }
@@ -893,7 +1027,7 @@ async function showImagePicker(file) {
     document.getElementById("pickerColumns").classList.add("picker-active");
   } catch (error) {
     console.error("Failed to extract images:", error);
-    alert("Failed to preview images: " + error.message + "\n\nConversion will proceed normally.");
+    showWebAlert("Failed to preview images: " + error.message + "\n\nConversion will proceed normally.");
     // Fallback: start conversion directly
     startConversionWithImageStates();
   }
@@ -916,6 +1050,7 @@ function renderImageGrid() {
     const state = imageStates[img.path] || 0;
 
     const item = document.createElement("div");
+    const imageName = escapeHtml(img.name);
 
     if (isCover) {
       // Cover image - locked, cannot be split
@@ -923,8 +1058,8 @@ function renderImageGrid() {
       item.title = `${img.width}×${img.height} - Cover image (locked)`;
       item.innerHTML = `
           <span class="image-state-badge cover-badge">🔒</span>
-          <img src="${img.dataUrl}" alt="${img.name}" loading="lazy">
-          <div class="image-name">${img.name}</div>
+          <img src="${img.dataUrl}" alt="${imageName}" loading="lazy">
+          <div class="image-name">${imageName}</div>
         `;
     } else if (isSeparator) {
       // Separator/ornament - locked, cannot be split
@@ -932,8 +1067,8 @@ function renderImageGrid() {
       item.title = `${img.width}×${img.height} - Separator (locked)`;
       item.innerHTML = `
           <span class="image-state-badge separator-badge">✦</span>
-          <img src="${img.dataUrl}" alt="${img.name}" loading="lazy">
-          <div class="image-name">${img.name}</div>
+          <img src="${img.dataUrl}" alt="${imageName}" loading="lazy">
+          <div class="image-name">${imageName}</div>
         `;
     } else {
       // All other images are selectable - all modes allowed
@@ -987,8 +1122,8 @@ function renderImageGrid() {
           <div class="image-preview-overlay">
             ${splitLinesHtml}
           </div>
-          <img src="${img.dataUrl}" alt="${img.name}" loading="lazy">
-          <div class="image-name">${img.name}</div>
+          <img src="${img.dataUrl}" alt="${imageName}" loading="lazy">
+          <div class="image-name">${imageName}</div>
         `;
     }
 
@@ -1087,7 +1222,7 @@ document.addEventListener("DOMContentLoaded", function () {
     const link = event.target.closest(".image-preview-link");
     if (!link) return;
     event.preventDefault();
-    openImagePreview(link.getAttribute("href"), link.textContent);
+    openImagePreview(link);
   });
 
   const qualitySlider = document.getElementById("qualitySlider");
@@ -1138,7 +1273,7 @@ document.addEventListener("DOMContentLoaded", function () {
 
 function openFolderModal() {
   document.getElementById("folderPathDisplay").textContent = currentPath === "/" ? "/ 🏠" : currentPath;
-  document.getElementById("folderModal").classList.add("open");
+  openWebModal("folderModal");
   document.getElementById("folderName").value = "";
   setTimeout(() => document.getElementById("folderName").focus(), 50);
   document.getElementById("folderName").onkeydown = (e) => {
@@ -1147,7 +1282,7 @@ function openFolderModal() {
 }
 
 function closeFolderModal() {
-  document.getElementById("folderModal").classList.remove("open");
+  closeWebModal("folderModal");
 }
 
 // Toggle select-all checkbox
@@ -1174,7 +1309,7 @@ function getSelectedItems() {
 function openDeleteSelectedModal() {
   const items = getSelectedItems();
   if (items.length === 0) {
-    alert("Please select at least one item to delete.");
+    showWebAlert("Please select at least one item to delete.");
     return;
   }
   openDeleteModalForItems(items);
@@ -1197,11 +1332,11 @@ function openDeleteModalForItems(items) {
     div.textContent = (it.isFolder ? "📁 " : "📄 ") + it.path;
     listEl.appendChild(div);
   });
-  document.getElementById("deleteModal").classList.add("open");
+  openWebModal("deleteModal");
 }
 
 function closeDeleteModal() {
-  document.getElementById("deleteModal").classList.remove("open");
+  closeWebModal("deleteModal");
 }
 
 async function confirmDelete() {
@@ -1244,7 +1379,7 @@ async function confirmDelete() {
 
     const shown = failed.slice(0, 3).join("\n");
     const hiddenCount = failed.length - 3;
-    alert(
+    showWebAlert(
       "Failed to delete " +
         failed.length +
         " item" +
@@ -1255,7 +1390,7 @@ async function confirmDelete() {
     );
     closeDeleteModal();
   } catch (_) {
-    alert("Failed to delete - network error");
+    showWebAlert("Failed to delete - network error");
     closeDeleteModal();
   } finally {
     if (deleteBtn) {
@@ -1444,6 +1579,9 @@ const X_DEFAULT_REFERENCE_CHARACTERS_PER_PAGE = 1500;
 // Dynamic conversion settings (updated by UI)
 let DEVICE_TARGET = "auto"; // 'auto' | 'X4' | 'X3'
 let DETECTED_DEVICE = null; // populated from /api/status
+let deviceSupportsEmbeddedFonts = false;
+let deviceStatusPromise = null;
+let removeEmbeddedFontsOverride = null;
 let ACTIVE_DEVICE = DEFAULT_DEVICE;
 let MAX_WIDTH = DEFAULT_MAX_WIDTH;
 let MAX_HEIGHT = DEFAULT_MAX_HEIGHT;
@@ -1472,6 +1610,7 @@ function getCurrentUploadSettings() {
     renameFromMetadata: !!document.getElementById("renameFromMetadataToggle")?.checked,
     splitLongSections: !!document.getElementById("splitLongSectionsToggle")?.checked,
     preserveCoverColor: !!document.getElementById("preserveCoverColorToggle")?.checked,
+    removeEmbeddedFonts: removeEmbeddedFontsOverride ?? undefined,
     quality: parseInt(document.getElementById("qualitySlider")?.value || JPEG_QUALITY, 10),
     referenceCharacters: parseInt(
       document.getElementById("referenceCharactersInput")?.value || X_DEFAULT_REFERENCE_CHARACTERS_PER_PAGE,
@@ -1492,6 +1631,9 @@ function applyUploadSettings(settings = {}) {
     document.getElementById("renameFromMetadataToggle").checked = !!merged.renameFromMetadata;
     document.getElementById("splitLongSectionsToggle").checked = !!merged.splitLongSections;
     document.getElementById("preserveCoverColorToggle").checked = !!merged.preserveCoverColor;
+    // Existing remembered booleans are choices; a missing value follows this device.
+    removeEmbeddedFontsOverride = typeof settings.removeEmbeddedFonts === "boolean" ? settings.removeEmbeddedFonts : null;
+    updateEmbeddedFontToggle();
     document.getElementById("export-log-checkbox").checked = !!merged.exportLog;
     document.getElementById("rememberUploadSettings").checked = !!settings.rememberSettings;
     document.getElementById("referenceCharactersInput").value = normalizedReferenceCharactersPerPage(
@@ -1562,13 +1704,36 @@ const exportLogCheckbox = document.getElementById("export-log-checkbox");
 // CrossSmudge version (fetched from API)
 let crosspointVersion = "Unknown";
 
-// Fetch version from API
+function shouldRemoveEmbeddedFonts() {
+  return removeEmbeddedFontsOverride ?? !deviceSupportsEmbeddedFonts;
+}
+
+function updateEmbeddedFontToggle() {
+  const toggle = document.getElementById("removeEmbeddedFontsToggle");
+  if (toggle) toggle.checked = shouldRemoveEmbeddedFonts();
+}
+
+function setRemoveEmbeddedFonts(value) {
+  removeEmbeddedFontsOverride = value;
+  updateUploadSettingsPersistence();
+}
+
+function ensureDeviceStatus() {
+  deviceStatusPromise ??= fetchVersion();
+  return deviceStatusPromise;
+}
+
+// A slow or unavailable device must not block optimization indefinitely.
 async function fetchVersion() {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 3000);
   try {
-    const response = await fetch("/api/status");
+    const response = await fetch("/api/status", { signal: controller.signal });
     if (response.ok) {
       const data = await response.json();
       crosspointVersion = data.version || "Unknown";
+      deviceSupportsEmbeddedFonts = data.embeddedFonts === true;
+      updateEmbeddedFontToggle();
       if (data.device === "X3" || data.device === "X4") {
         DETECTED_DEVICE = data.device;
         applyDeviceTarget();
@@ -1576,6 +1741,8 @@ async function fetchVersion() {
     }
   } catch (e) {
     console.error("Failed to fetch version:", e);
+  } finally {
+    clearTimeout(timer);
   }
 }
 
@@ -1730,7 +1897,7 @@ function logImage(
       "SPLIT",
     );
     if (partsDetail) {
-      log(`<span class="log-detail" style="margin-left: 20px;">↳ ${partsDetail}</span>`, "", "");
+      log(`<span class="log-detail" style="margin-left: 20px;">↳ ${escapeHtml(partsDetail)}</span>`, "", "");
     }
   } else {
     conversionStats.images++;
@@ -1747,7 +1914,7 @@ function logImage(
 // Log fix applied
 function logFix(type, detail) {
   conversionStats.fixes++;
-  log(`${type}: <span class="log-detail">${detail}</span>`, "success", "FIX");
+  log(`${type}: <span class="log-detail">${escapeHtml(detail)}</span>`, "success", "FIX");
 }
 
 // Log skipped item
@@ -1759,7 +1926,7 @@ function logSkip(name, reason) {
 // Log error
 function logError(message) {
   conversionStats.errors++;
-  log(message, "error", "ERROR");
+  log(escapeHtml(message), "error", "ERROR");
 }
 
 // Log summary table
@@ -2105,7 +2272,7 @@ function scrubBlankCodepoints(text) {
 function scrubEpubTextResource(path, text) {
   const scrubbed = scrubBlankCodepoints(text);
   if (scrubbed.count > 0) {
-    logFix("Blank codepoints", `${escapeHtml(path.split("/").pop())} (${scrubbed.count} removed)`);
+    logFix("Blank codepoints", `${path.split("/").pop()} (${scrubbed.count} removed)`);
   }
   return scrubbed.text;
 }
@@ -2242,7 +2409,13 @@ async function maybeRenameEbookFile(file) {
 }
 
 function reserveAvailableUploadFilename(fileName, usedFileNames) {
-  const normalize = (name) => name.toLowerCase();
+  // Use NFC filenames for cross-platform SD card compatibility (CrossPoint #3961).
+  const normalizedName = fileName.normalize("NFC");
+  if (normalizedName !== fileName) {
+    console.log(`[Upload] Normalized filename to NFC: ${fileName} -> ${normalizedName}`);
+    fileName = normalizedName;
+  }
+  const normalize = (name) => name.normalize("NFC").toLowerCase();
   if (!usedFileNames.has(normalize(fileName))) {
     usedFileNames.add(normalize(fileName));
     return fileName;
@@ -2260,6 +2433,7 @@ function reserveAvailableUploadFilename(fileName, usedFileNames) {
   } while (usedFileNames.has(normalize(candidateName)));
 
   usedFileNames.add(normalize(candidateName));
+  console.log(`[Upload] Renamed to avoid collision: ${fileName} -> ${candidateName}`);
   return candidateName;
 }
 
@@ -2267,7 +2441,7 @@ async function fetchExistingUploadNames() {
   const response = await fetch(`/api/files?path=${encodeURIComponent(currentPath)}&_=${Date.now()}`);
   if (!response.ok) throw new Error(`${response.status} ${response.statusText}`);
   const entries = await response.json();
-  return new Set(entries.map((entry) => entry.name.toLowerCase()));
+  return new Set(entries.map((entry) => entry.name.normalize("NFC").toLowerCase()));
 }
 
 /**
@@ -2356,7 +2530,12 @@ function stripComments(xml) {
 
     if (xml.startsWith("<!--", next)) {
       const close = xml.indexOf("-->", next + 4);
-      const end = close < 0 ? xml.length : close + 3;
+      if (close < 0) {
+        // Leave ambiguous content intact; the XHTML repair must see the open comment.
+        out.push(xml.slice(next));
+        break;
+      }
+      const end = close + 3;
       count++;
       bytes += encoder.encode(xml.slice(next, end)).length;
       index = end;
@@ -2404,6 +2583,249 @@ function safeSerialize(doc, originalContent) {
   result = result.replace(/ ns\d+:/g, " ");
 
   return result;
+}
+
+const HTML_VOID_ELEMENTS = new Set([
+  "area", "base", "br", "col", "embed", "hr", "img", "input",
+  "link", "meta", "param", "source", "track", "wbr"
+]);
+const HTML_RAW_TEXT_ELEMENTS = new Set([
+  "style", "xmp", "iframe", "noembed", "noframes"
+]);
+const HTML_RCDATA_ELEMENTS = new Set(["title", "textarea"]);
+const HTML_UNSAFE_REPAIR_ELEMENTS = new Set(["script", "plaintext", "frameset", "noscript", "select", "form", "template"]);
+const HTML_FOREIGN_INTEGRATION_POINTS = new Set(["foreignobject", "desc", "title", "mi", "mo", "mn", "ms", "mtext", "annotation-xml"]);
+const HTML_STRIPS_FIRST_NEWLINE = new Set(["pre", "listing", "textarea"]);
+const XHTML_START_TAG_RE = /<([A-Za-z][A-Za-z0-9:._-]*)(?=[\s/>]|$)/y;
+const XHTML_END_TAG_RE = /<\/([A-Za-z][A-Za-z0-9:._-]*)[\t\n\f\r ]*>/y;
+
+/**
+ * Prepare XHTML source for HTML5 parsing without silent data loss:
+ * - Strip the leading XML declaration before parsing (restored when serializing).
+ * - Convert CDATA sections to escaped text (or unwrap safely inside HTML raw-text tags).
+ * - Expand XML self-closing non-void elements (<title/> -> <title></title>) so
+ *   HTML5 does not ignore the slash and swallow subsequent chapter content.
+ * - Decline constructs that can swallow or silently rewrite content in HTML mode,
+ *   including scripts, processing instructions, internal DTDs, and unclosed raw text.
+ */
+function prepareXhtmlForHtmlParser(xhtml) {
+  const src = xhtml.replace(/^\s*<\?xml\s[\s\S]*?\?>\s*/i, "");
+  const out = [];
+  let i = 0;
+  let foreignDepth = 0;
+
+  while (i < src.length) {
+    const lt = src.indexOf("<", i);
+    if (lt < 0) {
+      out.push(src.slice(i));
+      break;
+    }
+    if (lt > i) out.push(src.slice(i, lt));
+
+    if (src.startsWith("<!--", lt)) {
+      const close = src.indexOf("-->", lt + 4);
+      if (close < 0) return null;
+      out.push(src.slice(lt, close + 3));
+      i = close + 3;
+      continue;
+    }
+
+    if (src.startsWith("<![CDATA[", lt)) {
+      const close = src.indexOf("]]>", lt + 9);
+      if (close < 0) return null;
+      out.push(xmlEscape(src.slice(lt + 9, close)));
+      i = close + 3;
+      continue;
+    }
+
+    if (src.startsWith("<?", lt)) return null;
+
+    if (src[lt + 1] === "!") {
+      if (!/^<!doctype(?=[\s>]|$)/i.test(src.slice(lt, lt + 10))) return null;
+      let j = lt + 9;
+      let quote = "";
+      while (j < src.length) {
+        const ch = src[j];
+        if (quote) {
+          if (ch === quote) quote = "";
+        } else if (ch === "\"" || ch === "'") {
+          quote = ch;
+        } else if (ch === "[") {
+          return null;
+        } else if (ch === ">") {
+          break;
+        }
+        j++;
+      }
+      if (j >= src.length) return null;
+      out.push(src.slice(lt, j + 1));
+      i = j + 1;
+      continue;
+    }
+
+    if (src[lt + 1] === "/") {
+      XHTML_END_TAG_RE.lastIndex = lt;
+      const closeMatch = XHTML_END_TAG_RE.exec(src);
+      if (closeMatch) {
+        const lowerClose = closeMatch[1].toLowerCase();
+        if (foreignDepth > 0 && (lowerClose === "svg" || lowerClose === "math")) {
+          foreignDepth--;
+        }
+        out.push(closeMatch[0]);
+        i = lt + closeMatch[0].length;
+        continue;
+      }
+      out.push("<");
+      i = lt + 1;
+      continue;
+    }
+
+    XHTML_START_TAG_RE.lastIndex = lt;
+    const nameMatch = XHTML_START_TAG_RE.exec(src);
+    if (!nameMatch) {
+      out.push("<");
+      i = lt + 1;
+      continue;
+    }
+
+    const tagName = nameMatch[1];
+    const lowerName = tagName.toLowerCase();
+    if (HTML_UNSAFE_REPAIR_ELEMENTS.has(lowerName)
+        || (foreignDepth > 0 && HTML_FOREIGN_INTEGRATION_POINTS.has(lowerName))) return null;
+    let j = lt + 1 + tagName.length;
+    let quote = "";
+    let afterEq = false;
+    let inUnquotedVal = false;
+    while (j < src.length) {
+      const ch = src[j];
+      if (quote) {
+        if (ch === quote) quote = "";
+      } else if (ch === ">") {
+        break;
+      } else if (ch === "<") {
+        return null;
+      } else if (ch === "\"" || ch === "'") {
+        if (afterEq) {
+          quote = ch;
+          afterEq = false;
+        } else if (!inUnquotedVal) {
+          quote = ch;
+        }
+      } else if (ch === "=") {
+        if (!inUnquotedVal) afterEq = true;
+      } else if (ch === " " || ch === "\t" || ch === "\n" || ch === "\r" || ch === "\f") {
+        inUnquotedVal = false;
+      } else if (afterEq) {
+        afterEq = false;
+        inUnquotedVal = true;
+      }
+      j++;
+    }
+    if (j >= src.length) return null;
+
+    const isSelfClosing = src[j - 1] === "/" && !inUnquotedVal;
+    if (isSelfClosing) {
+      if (foreignDepth > 0 || lowerName === "svg" || lowerName === "math" || HTML_VOID_ELEMENTS.has(lowerName)) {
+        out.push(src.slice(lt, j + 1));
+      } else {
+        out.push(src.slice(lt, j - 1).trimEnd() + "></" + tagName + ">");
+      }
+      i = j + 1;
+      continue;
+    }
+
+    out.push(src.slice(lt, j + 1));
+    i = j + 1;
+
+    if (lowerName === "svg" || lowerName === "math") {
+      foreignDepth++;
+      continue;
+    }
+    if (foreignDepth > 0) continue;
+    // In HTML mode the parser drops a leading line break in these elements.
+    // Add one for the parser to consume, regardless of how the original begins.
+    if (HTML_STRIPS_FIRST_NEWLINE.has(lowerName)) out.push("\n");
+
+    const isRawText = HTML_RAW_TEXT_ELEMENTS.has(lowerName);
+    const isRcdata = HTML_RCDATA_ELEMENTS.has(lowerName);
+    if (isRawText || isRcdata) {
+      const closeRe = new RegExp("</" + lowerName + "(?=[\\t\\n\\f\\r />])", "gi");
+      let bodyStart = i;
+      let closed = false;
+      while (bodyStart < src.length) {
+        closeRe.lastIndex = bodyStart;
+        const closeMatch = closeRe.exec(src);
+        const closeAt = closeMatch ? closeMatch.index : -1;
+        const cdataOffset = src.slice(bodyStart, closeAt < 0 ? src.length : closeAt).indexOf("<![CDATA[");
+
+        if (cdataOffset >= 0) {
+          const cdataAt = bodyStart + cdataOffset;
+          const cdataEnd = src.indexOf("]]>", cdataAt + 9);
+          if (cdataEnd < 0) return null;
+          out.push(src.slice(bodyStart, cdataAt));
+          const payload = src.slice(cdataAt + 9, cdataEnd);
+          if (isRawText) {
+            closeRe.lastIndex = 0;
+            if (closeRe.test(payload)) return null;
+            out.push(payload);
+          } else {
+            out.push(xmlEscape(payload));
+          }
+          bodyStart = cdataEnd + 3;
+          continue;
+        }
+
+        if (closeAt < 0) return null;
+        const closeGt = src.indexOf(">", closeAt + 2 + lowerName.length);
+        if (closeGt < 0) return null;
+        out.push(src.slice(bodyStart, closeGt + 1));
+        i = closeGt + 1;
+        closed = true;
+        break;
+      }
+      if (!closed) return null;
+    }
+  }
+
+  return out.join("");
+}
+
+/**
+ * Repair malformed XHTML (e.g. unclosed tags, bare & or void elements) by
+ * reparsing through the browser's HTML5 parser and serializing back to XML.
+ * Returns text only if the result passes strict XHTML parsing.
+ */
+function repairMalformedXhtml(xhtml, originalContent, parser) {
+  const htmlInput = prepareXhtmlForHtmlParser(xhtml);
+  if (htmlInput === null) return null;
+  const htmlDoc = parser.parseFromString(htmlInput, "text/html");
+  const repaired = serializeRepairedXhtml(htmlDoc, originalContent);
+  const xmlDoc = parser.parseFromString(repaired, "application/xhtml+xml");
+  if (hasXmlParserError(xmlDoc) || xmlDoc.documentElement?.namespaceURI !== "http://www.w3.org/1999/xhtml") {
+    return null;
+  }
+  return repaired;
+}
+
+function hasXmlParserError(doc) {
+  // Firefox uses a dedicated namespace; Chromium injects an error block before the XHTML content.
+  const root = doc.documentElement;
+  return !root || root.localName === "parsererror" ||
+    doc.getElementsByTagNameNS("http://www.mozilla.org/newlayout/xml/parsererror.xml", "parsererror").length > 0 ||
+    root.firstElementChild?.localName === "parsererror" ||
+    (root.firstElementChild?.localName === "body" && root.firstElementChild.firstElementChild?.localName === "parsererror"
+      && root.firstElementChild.firstElementChild.firstElementChild?.localName === "h3");
+}
+
+function serializeRepairedXhtml(doc, originalContent) {
+  // Keep namespace prefixes intact so the repaired chapter remains valid XML.
+  const xmlDeclaration = /^\s*(<\?xml\s[^?]*\?>)\s*/;
+  const serialized = new XMLSerializer().serializeToString(doc);
+  const declaration = originalContent.match(xmlDeclaration);
+  if (!declaration) return serialized;
+  // JSZip writes strings as UTF-8, including chapters originally decoded from legacy encodings.
+  const utf8Declaration = declaration[1].replace(/(\bencoding\s*=\s*)(["'])[^"']*\2/i, '$1"UTF-8"');
+  return utf8Declaration + "\n" + serialized.replace(xmlDeclaration, "");
 }
 
 function findXmlDoctypeEnd(content, start) {
@@ -3639,9 +4061,7 @@ function ensureCoverMetaRegex(o) {
   return { o, fixed: false };
 }
 
-function flattenCanvasAlpha(ctx, width, height) {
-  const imageData = ctx.getImageData(0, 0, width, height);
-  const data = imageData.data;
+function flattenCanvasAlpha(data) {
   for (let i = 0; i < data.length; i += 4) {
     if (data[i + 3] === 255) continue;
     const a = data[i + 3] / 255;
@@ -3650,21 +4070,58 @@ function flattenCanvasAlpha(ctx, width, height) {
     data[i + 2] = Math.round(data[i + 2] * a + 255 * (1 - a));
     data[i + 3] = 255;
   }
-  ctx.putImageData(imageData, 0, 0);
 }
 
-// Apply grayscale to canvas image data
-function applyGrayscale(ctx, width, height) {
-  flattenCanvasAlpha(ctx, width, height);
-  if (!ENABLE_GRAYSCALE) return;
-  const imageData = ctx.getImageData(0, 0, width, height);
-  const data = imageData.data;
+// Match Inky desktop's 1% autocontrast followed by a 1.2x boost around the stretched mean.
+function applyImageContrast(data) {
+  const histogram = new Uint32Array(256);
+  const pixelCount = data.length / 4;
   for (let i = 0; i < data.length; i += 4) {
-    const gray = Math.round(data[i] * 0.299 + data[i + 1] * 0.587 + data[i + 2] * 0.114);
+    // Pillow RGB-to-L luminance coefficients, scaled by 65536.
+    const gray = (19595 * data[i] + 38470 * data[i + 1] + 7471 * data[i + 2] + 32768) >> 16;
     data[i] = gray;
-    data[i + 1] = gray;
-    data[i + 2] = gray;
+    histogram[gray]++;
   }
+
+  const cutoff = Math.floor(pixelCount / 100);
+  let low = 0;
+  let high = 255;
+  let skipped = 0;
+  while (low < 255 && skipped + histogram[low] <= cutoff) {
+    skipped += histogram[low];
+    low++;
+  }
+  skipped = 0;
+  while (high > 0 && skipped + histogram[high] <= cutoff) {
+    skipped += histogram[high];
+    high--;
+  }
+
+  const tones = new Uint8ClampedArray(256);
+  const scale = high > low ? 255 / (high - low) : 1;
+  let sum = 0;
+  for (let gray = 0; gray < 256; gray++) {
+    tones[gray] = high > low ? Math.trunc(gray * scale - low * scale) : gray;
+    sum += tones[gray] * histogram[gray];
+  }
+  const mean = Math.round(sum / pixelCount);
+  // Pillow blends in single precision, then truncates to an 8-bit sample.
+  const factor = Math.fround(1.2);
+  for (let gray = 0; gray < 256; gray++) {
+    tones[gray] = Math.trunc(Math.fround(mean + factor * (tones[gray] - mean)));
+  }
+  for (let i = 0; i < data.length; i += 4) {
+    const tone = tones[data[i]];
+    data[i] = tone;
+    data[i + 1] = tone;
+    data[i + 2] = tone;
+  }
+}
+
+function applyGrayscale(ctx, width, height) {
+  const imageData = ctx.getImageData(0, 0, width, height);
+  flattenCanvasAlpha(imageData.data);
+  if (ENABLE_GRAYSCALE) applyImageContrast(imageData.data);
   ctx.putImageData(imageData, 0, 0);
 }
 
@@ -3688,8 +4145,47 @@ async function findEpubCoverImagePaths(zip) {
     return !properties.includes("cover-image") &&
       (item.getAttribute("media-type") || "").startsWith("image/") && /cover/i.test(`${id} ${href}`);
     });
+  const coverPaths = new Set();
   const href = coverItem?.getAttribute("href");
-  return href ? new Set([resolvePath(opfPath, decodeHref(href.split("#")[0]))]) : new Set();
+  if (href) coverPaths.add(resolvePath(opfPath, decodeHref(href.split("#")[0])));
+
+  const coverPagePaths = new Set(
+    items
+      .filter((item) => {
+        const itemHref = item.getAttribute("href") || "";
+        const id = item.getAttribute("id") || "";
+        const mediaType = item.getAttribute("media-type") || "";
+        const hasCoverToken = /(?:^|[-_])cover(?:[-_]|$)/i.test(id) ||
+          /(?:^|\/)cover(?:[-_][^/]*)?\.(?:x?html?)$/i.test(itemHref);
+        return /(?:xhtml|html)/i.test(mediaType) && hasCoverToken;
+      })
+      .map((item) => resolvePath(opfPath, decodeHref((item.getAttribute("href") || "").split("#")[0]))),
+  );
+  for (const reference of Array.from(doc.getElementsByTagName("reference"))) {
+    if ((reference.getAttribute("type") || "").toLowerCase() === "cover") {
+      const pageHref = reference.getAttribute("href");
+      if (pageHref) coverPagePaths.add(resolvePath(opfPath, decodeHref(pageHref.split("#")[0])));
+    }
+  }
+  if (coverPaths.size > 0) {
+    const firstSpineId = doc.getElementsByTagName("itemref")[0]?.getAttribute("idref");
+    const firstSpineItem = firstSpineId && items.find((item) => item.getAttribute("id") === firstSpineId);
+    const firstSpineHref = firstSpineItem?.getAttribute("href");
+    if (firstSpineHref) {
+      coverPagePaths.add(resolvePath(opfPath, decodeHref(firstSpineHref.split("#")[0])));
+    }
+  }
+  for (const pagePath of coverPagePaths) {
+    const page = zip.files[pagePath];
+    if (!page) continue;
+    const pageDoc = new DOMParser().parseFromString(await safeReadText(page), "application/xhtml+xml");
+    if (pageDoc.getElementsByTagName("parsererror").length) continue;
+    for (const image of Array.from(pageDoc.querySelectorAll("img, image"))) {
+      const imageHref = image.getAttribute("src") || image.getAttribute("href") || image.getAttribute("xlink:href");
+      if (imageHref) coverPaths.add(resolvePath(pagePath, decodeHref(imageHref.split("#")[0])));
+    }
+  }
+  return coverPaths;
 }
 
 // Process single image - returns array of {data, suffix} objects
@@ -4199,23 +4695,24 @@ function crossInkPxcStyle(rules, image) {
   return style;
 }
 
-function crossInkPxcLength(value, relative) {
+function crossInkPxcLength(value, relative, viewportWidth = relative) {
   if (!value) return undefined;
   const parsed = Number.parseFloat(value);
   if (!Number.isFinite(parsed)) return undefined;
-  if (value.endsWith("%") || value.endsWith("vw")) return Math.max(1, Math.round(relative * parsed / 100));
+  if (value.endsWith("vw")) return Math.max(1, Math.round(viewportWidth * parsed / 100));
+  if (value.endsWith("%")) return Math.max(1, Math.round(relative * parsed / 100));
   if (!value.endsWith("px") && !/^\d+(?:\.\d+)?$/.test(value)) return undefined;
   return Math.max(1, Math.round(parsed));
 }
 
-function crossInkPxcSize(width, height, style, viewportWidth, viewportHeight) {
-  let resolvedWidth = crossInkPxcLength(style.width, viewportWidth);
-  let resolvedHeight = crossInkPxcLength(style.height, viewportHeight);
+function crossInkPxcSize(width, height, style) {
+  let resolvedWidth = crossInkPxcLength(style.width, MAX_WIDTH);
+  let resolvedHeight = crossInkPxcLength(style.height, MAX_HEIGHT, MAX_WIDTH);
   if (!resolvedWidth && !resolvedHeight) return { width, height };
   if (!resolvedWidth) resolvedWidth = Math.max(1, Math.round(resolvedHeight * width / height));
   if (!resolvedHeight) resolvedHeight = Math.max(1, Math.round(resolvedWidth * height / width));
-  if (resolvedWidth > viewportWidth || resolvedHeight > viewportHeight) {
-    const scale = Math.min(viewportWidth / resolvedWidth, viewportHeight / resolvedHeight);
+  if (resolvedWidth > MAX_WIDTH || resolvedHeight > MAX_HEIGHT) {
+    const scale = Math.min(MAX_WIDTH / resolvedWidth, MAX_HEIGHT / resolvedHeight);
     resolvedWidth = Math.max(1, Math.round(resolvedWidth * scale));
     resolvedHeight = Math.max(1, Math.round(resolvedHeight * scale));
   }
@@ -4359,9 +4856,6 @@ async function buildCrossInkPxcSidecars(out, zip, xhtmlFiles) {
   }
   const entries = [];
   const seen = new Set();
-  // The display is landscape while the UI's conversion bounds are portrait.
-  const viewportWidth = MAX_HEIGHT;
-  const viewportHeight = MAX_WIDTH;
   for (const [xhtmlPath, xhtml] of Object.entries(xhtmlFiles)) {
     const doc = new DOMParser().parseFromString(xhtml, "text/html");
     const rules = [];
@@ -4380,7 +4874,7 @@ async function buildCrossInkPxcSidecars(out, zip, xhtmlFiles) {
         const sourceHeight = bitmap.height;
         if (bitmap.close) bitmap.close();
         if (!sourceWidth || !sourceHeight) continue;
-        const size = crossInkPxcSize(sourceWidth, sourceHeight, crossInkPxcStyle(rules, image), viewportWidth, viewportHeight);
+        const size = crossInkPxcSize(sourceWidth, sourceHeight, crossInkPxcStyle(rules, image));
         if (entries.length >= 256 || entries.some((e) => e.href === href) || !crossInkIndexPath(href, 128)) continue;
         const key = `${href}:${size.width}x${size.height}`;
         if (seen.has(key)) continue;
@@ -4398,6 +4892,105 @@ async function buildCrossInkPxcSidecars(out, zip, xhtmlFiles) {
   return entries;
 }
 
+// Strip complete @font-face blocks while respecting comments, quotes, and braces.
+function stripEmbeddedFontRules(css) {
+  const tokens = /\/\*[\s\S]*?\*\/|"(?:\\[\s\S]|[^"\\])*"|'(?:\\[\s\S]|[^'\\])*'|@font-face\b|[{}]/gi;
+  let start = -1;
+  let depth = 0;
+  let cursor = 0;
+  let result = "";
+  for (const match of css.matchAll(tokens)) {
+    const token = match[0];
+    if (start < 0 && token.toLowerCase() === "@font-face") {
+      start = match.index;
+    } else if (start >= 0 && token === "{") {
+      depth++;
+    } else if (start >= 0 && token === "}" && --depth === 0) {
+      result += css.slice(cursor, start);
+      cursor = match.index + 1;
+      start = -1;
+    }
+  }
+  return result + css.slice(cursor);
+}
+
+async function removeEmbeddedFontsFromZip(zip) {
+  const fonts = new Set();
+  const fontExtension = /\.(?:ttf|otf|ttc|otc|woff2?|eot|cpfont)$/i;
+  const fontMediaType = /^(?:font\/|application\/(?:x-font|font|vnd\.ms-opentype|vnd\.ms-fontobject))|opentype|truetype/i;
+  const fontAlgorithms = new Set([
+    "http://www.idpf.org/2008/embedding",
+    "http://ns.adobe.com/pdf/enc#RC",
+  ]);
+  const resolveFontPath = (base, href) => {
+    let decoded = href.split(/[?#]/)[0];
+    try { decoded = decodeURIComponent(decoded); } catch (_) { /* Keep literal paths. */ }
+    const parts = (decoded.startsWith("/") ? decoded : base.slice(0, base.lastIndexOf("/") + 1) + decoded).split("/");
+    const normalized = [];
+    for (const part of parts) {
+      if (part === "..") normalized.pop();
+      else if (part && part !== ".") normalized.push(part);
+    }
+    return normalized.join("/");
+  };
+  for (const [path, entry] of Object.entries(zip.files)) {
+    if (!entry.dir && fontExtension.test(path)) fonts.add(path);
+  }
+  const packages = [];
+  for (const [path, entry] of Object.entries(zip.files)) {
+    if (entry.dir || !path.toLowerCase().endsWith(".opf")) continue;
+    const original = await safeReadText(entry);
+    const doc = new DOMParser().parseFromString(original, "application/xml");
+    if (doc.querySelector("parsererror")) throw new Error("Could not read EPUB font manifest");
+    packages.push({ path, original, doc });
+    for (const item of doc.getElementsByTagNameNS("*", "item")) {
+      const href = item.getAttribute("href") || "";
+      if (fontExtension.test(href) || fontMediaType.test(item.getAttribute("media-type") || "")) {
+        fonts.add(resolveFontPath(path, href));
+      }
+    }
+  }
+  const encryption = zip.file("META-INF/encryption.xml");
+  if (encryption) {
+    const original = await safeReadText(encryption);
+    const doc = new DOMParser().parseFromString(original, "application/xml");
+    if (doc.querySelector("parsererror")) throw new Error("Could not read EPUB font obfuscation metadata");
+    let changed = false;
+    for (const encrypted of [...doc.getElementsByTagNameNS("*", "EncryptedData")]) {
+      const algorithm = encrypted.getElementsByTagNameNS("*", "EncryptionMethod")[0]?.getAttribute("Algorithm");
+      const uri = encrypted.getElementsByTagNameNS("*", "CipherReference")[0]?.getAttribute("URI");
+      if (!uri) continue;
+      const path = resolveFontPath("", uri);
+      if (fontAlgorithms.has(algorithm)) fonts.add(path);
+      if (fonts.has(path)) { encrypted.remove(); changed = true; }
+    }
+    if (changed) {
+      if (doc.getElementsByTagNameNS("*", "EncryptedData").length) {
+        zip.file("META-INF/encryption.xml", safeSerialize(doc, original));
+      } else zip.remove("META-INF/encryption.xml");
+    }
+  }
+  for (const { path, original, doc } of packages) {
+    let changed = false;
+    for (const item of [...doc.getElementsByTagNameNS("*", "item")]) {
+      if (fonts.has(resolveFontPath(path, item.getAttribute("href") || ""))) {
+        item.remove(); changed = true;
+      }
+    }
+    if (changed) zip.file(path, safeSerialize(doc, original));
+  }
+  for (const path of fonts) zip.remove(path);
+  for (const [path, entry] of Object.entries(zip.files)) {
+    if (entry.dir || !/\.(?:css|xhtml|html|htm)$/i.test(path)) continue;
+    const original = await safeReadText(entry);
+    const cleaned = /\.css$/i.test(path)
+      ? stripEmbeddedFontRules(original)
+      : original.replace(/(<(?:[\w-]+:)?style\b[^>]*>)([\s\S]*?)(<\/(?:[\w-]+:)?style\s*>)/gi,
+          (_, open, css, close) => open + stripEmbeddedFontRules(css) + close);
+    if (cleaned !== original) zip.file(path, cleaned);
+  }
+}
+
 // Convert EPUB file - returns converted blob
 async function convertEpubFile(file, progressCallback) {
   const startTime = Date.now();
@@ -4406,7 +4999,7 @@ async function convertEpubFile(file, progressCallback) {
   // Initialize logging
   clearLog();
   showLog();
-  log(`<strong>${file.name}</strong> <span class="log-detail">(${formatBytes(originalSize)})</span>`, "", "INFO");
+  log(`<strong>${escapeHtml(file.name)}</strong> <span class="log-detail">(${formatBytes(originalSize)})</span>`, "", "INFO");
   log(
     `Quality: ${JPEG_QUALITY}% | Overlap: ${OVERLAP_PERCENT}% | Rotation: ${HANDEDNESS === "right" ? "CW" : "CCW"} | Grayscale: ${ENABLE_GRAYSCALE ? "ON" : "OFF"}`,
     "",
@@ -4415,6 +5008,8 @@ async function convertEpubFile(file, progressCallback) {
 
   const zip = await JSZip.loadAsync(file);
   await assertEpubHasNoContentEncryption(zip);
+  const removeEmbeddedFonts = shouldRemoveEmbeddedFonts();
+  if (removeEmbeddedFonts) await removeEmbeddedFontsFromZip(zip);
   const renamed = {};
   zip.forEach((p) => {
     const l = p.toLowerCase();
@@ -4460,7 +5055,7 @@ async function convertEpubFile(file, progressCallback) {
       } catch (imageError) {
         // Log error but continue with original image
         console.error(`Failed to process image ${path}:`, imageError);
-        log(`Warning: Failed to process ${path.split("/").pop()}, using original`, "warning", "IMG-ERR");
+        log(`Warning: Failed to process ${escapeHtml(path.split("/").pop())}, using original`, "warning", "IMG-ERR");
         delete renamed[path];
         out.file(path, data, { compression: "STORE", createFolders: false });
         if (progressCallback) progressCallback((i / entries.length) * 60);
@@ -4554,12 +5149,28 @@ async function convertEpubFile(file, progressCallback) {
 
     // Use DOMParser for all img modifications: remove width/height and handle split images
     try {
-      const whitespaceGuard = protectWhitespaceOnlyTextNodes(t);
+      let whitespaceGuard = protectWhitespaceOnlyTextNodes(t);
       const parser = new DOMParser();
-      const doc = parser.parseFromString(whitespaceGuard.content, "application/xhtml+xml");
-      const parseError = doc.querySelector("parsererror");
+      let doc = parser.parseFromString(whitespaceGuard.content, "application/xhtml+xml");
+      let repaired = false;
+      if (hasXmlParserError(doc)) {
+        // HTML parsing treats whitespace differently in tables and before <body>.
+        // Only protect whitespace once the repaired text is back in XML mode.
+        const repairedText = repairMalformedXhtml(t, content, parser);
+        if (repairedText) {
+          const repairedGuard = protectWhitespaceOnlyTextNodes(repairedText);
+          const repairedDoc = parser.parseFromString(repairedGuard.content, "application/xhtml+xml");
+          if (!hasXmlParserError(repairedDoc)) {
+            t = repairedText;
+            whitespaceGuard = repairedGuard;
+            doc = repairedDoc;
+            repaired = true;
+            logFix("Malformed XHTML", escapeHtml(basename(xhtmlPath)));
+          }
+        }
+      }
 
-      if (!parseError) {
+      if (!hasXmlParserError(doc)) {
         let modified = false;
 
         // Remove width/height attributes from ALL img tags (dimensions may have changed)
@@ -4688,9 +5299,11 @@ async function convertEpubFile(file, progressCallback) {
           }
         }
 
-        // Only serialize if we made changes
         if (modified) {
-          t = whitespaceGuard.restore(safeSerialize(doc, whitespaceGuard.content));
+          const serialized = repaired
+            ? serializeRepairedXhtml(doc, whitespaceGuard.content)
+            : safeSerialize(doc, whitespaceGuard.content);
+          t = whitespaceGuard.restore(serialized);
         }
       } else {
         const fallback = rewriteImageSrcReferences(t, xhtmlPath, renamed, splitImages);
@@ -4800,9 +5413,9 @@ async function convertEpubFile(file, progressCallback) {
     const manifest = new TextEncoder().encode(JSON.stringify({
       format: "crossink-optimizer",
       version: 1,
-      target: { device: ACTIVE_DEVICE.toLowerCase(), width: MAX_HEIGHT, height: MAX_WIDTH, grayscaleLevels: 4 },
+      target: { device: ACTIVE_DEVICE.toLowerCase(), width: MAX_WIDTH, height: MAX_HEIGHT, grayscaleLevels: 4 },
       generator: "crossink-web-uploader",
-      features: { htmlNormalized: true, cssFlattened: false, xLocations: true, prebuiltPxc: imageCacheEntries.length > 0 },
+      features: { htmlNormalized: true, fontsRemoved: removeEmbeddedFonts, cssFlattened: false, xLocations: true, prebuiltPxc: imageCacheEntries.length > 0 },
       images: imageCacheEntries,
     }));
     out.file(CROSSINK_OPTIMIZER_MANIFEST_PATH, manifest, { compression: "STORE", createFolders: false });
@@ -4902,7 +5515,15 @@ function getWsUrl() {
 // Upload file via WebSocket (faster, binary protocol)
 function uploadFileWebSocket(file, onProgress, onComplete, onError) {
   return new Promise((resolve, reject) => {
-    const ws = new WebSocket(getWsUrl());
+    let ws;
+    try {
+      ws = new WebSocket(getWsUrl());
+    } catch (err) {
+      // Browsers can refuse ws:// from an HTTPS page before a socket exists.
+      console.error("[WS] Could not open:", err);
+      reject(new Error("WebSocket connection failed"));
+      return;
+    }
     currentUploadWs = ws;
     let uploadStarted = false;
     let sendingChunks = false;
@@ -5060,7 +5681,7 @@ async function uploadFile() {
   const convertEnabled = document.getElementById("convertBeforeUpload").checked;
 
   if (files.length === 0) {
-    alert("Please select at least one file!");
+    showWebAlert("Please select at least one file!");
     return;
   }
 
@@ -5070,7 +5691,7 @@ async function uploadFile() {
     usedFileNames = await fetchExistingUploadNames();
   } catch (error) {
     isUploadInProgress = false;
-    alert(`Failed to check existing files: ${error.message}`);
+    showWebAlert(`Failed to check existing files: ${error.message}`);
     return;
   }
 
@@ -5175,14 +5796,13 @@ async function uploadFile() {
 
     const availableName = reserveAvailableUploadFilename(file.name, usedFileNames);
     if (availableName !== file.name) {
-      console.log(`[Upload] Renamed to avoid collision: ${file.name} -> ${availableName}`);
       file = new File([file], availableName, {
         type: file.type,
         lastModified: file.lastModified,
       });
     }
 
-    const methodText = useWebSocket ? " [WS]" : " [HTTP]";
+    let methodText = useWebSocket ? " [WS]" : " [HTTP]";
     const stageText = needsConversion ? "Converting & uploading" : "Uploading";
     progressText.style.color = "";
     progressText.textContent = `${stageText} ${file.name} (${currentIndex + 1}/${files.length})${methodText}`;
@@ -5268,6 +5888,11 @@ async function uploadFile() {
         const origFileSize = file.size;
 
         try {
+          if (removeEmbeddedFontsOverride === null) await ensureDeviceStatus();
+          if (operationCancelled) {
+            if (uploadGeneration === myGeneration) restoreAfterCancel();
+            return;
+          }
           const convertedBlob = await convertEpubFile(file, (percent) => {
             // Pass current quality setting to converter
             progressFill.style.width = percent * 0.5 + "%"; // Conversion takes first 50%
@@ -5306,7 +5931,17 @@ async function uploadFile() {
       }
 
       if (useWebSocket) {
-        await uploadFileWebSocket(file, onProgress, null, null);
+        try {
+          await uploadFileWebSocket(file, onProgress, null, null);
+        } catch (error) {
+          if (operationCancelled || error.message !== "WebSocket connection failed") throw error;
+          // Only failures before a transfer starts may retry via HTTP.
+          console.log("WebSocket failed, falling back to HTTP");
+          useWebSocket = false;
+          methodText = " [HTTP]";
+          progressText.textContent = `${stageText} ${file.name} (${currentIndex + 1}/${files.length})${methodText}`;
+          await uploadFileHTTP(file, onProgress, null, null);
+        }
       } else {
         await uploadFileHTTP(file, onProgress, null, null);
       }
@@ -5325,20 +5960,7 @@ async function uploadFile() {
         logError(`Upload failed: ${error.message}`);
       }
 
-      if (useWebSocket && error.message === "WebSocket connection failed") {
-        // Fall back to HTTP for all subsequent uploads
-        console.log("WebSocket failed, falling back to HTTP");
-        useWebSocket = false;
-        // Retry this file with HTTP
-        try {
-          await uploadFileHTTP(file, onProgress, null, null);
-          onComplete();
-        } catch (httpError) {
-          onError(httpError.message);
-        }
-      } else {
-        onError(error.message);
-      }
+      onError(error.message);
     }
   }
 
@@ -5433,12 +6055,12 @@ function createFolder() {
   const folderName = document.getElementById("folderName").value.trim();
 
   if (!folderName) {
-    alert("Please enter a folder name!");
+    showWebAlert("Please enter a folder name!");
     return;
   }
 
   if (!isSafeFileName(folderName)) {
-    alert("Folder name " + SAFE_FILE_NAME_RULE_MESSAGE);
+    showWebAlert("Folder name " + SAFE_FILE_NAME_RULE_MESSAGE);
     return;
   }
 
@@ -5453,12 +6075,12 @@ function createFolder() {
     if (xhr.status === 200) {
       window.location.reload();
     } else {
-      alert("Failed to create folder: " + xhr.responseText);
+      showWebAlert("Failed to create folder: " + xhr.responseText);
     }
   };
 
   xhr.onerror = function () {
-    alert("Failed to create folder - network error");
+    showWebAlert("Failed to create folder - network error");
   };
 
   xhr.send(formData);
@@ -5469,16 +6091,21 @@ function openRenameModal(name, path) {
   document.getElementById("renameItemName").textContent = "📄 " + name;
   document.getElementById("renameItemPath").value = path;
   document.getElementById("renameNewName").value = name;
-  document.getElementById("renameModal").classList.add("open");
+  openWebModal("renameModal");
   setTimeout(() => {
     const input = document.getElementById("renameNewName");
     input.focus();
-    input.select();
+    const dotIndex = name.lastIndexOf(".");
+    if (dotIndex > 0) {
+      input.setSelectionRange(0, dotIndex);
+    } else {
+      input.select();
+    }
   }, 50);
 }
 
 function closeRenameModal() {
-  document.getElementById("renameModal").classList.remove("open");
+  closeWebModal("renameModal");
 }
 
 function confirmRename() {
@@ -5486,11 +6113,11 @@ function confirmRename() {
   const newName = document.getElementById("renameNewName").value.trim();
 
   if (!newName) {
-    alert("Please enter a new name.");
+    showWebAlert("Please enter a new name.");
     return;
   }
   if (!isSafeFileName(newName)) {
-    alert("File name " + SAFE_FILE_NAME_RULE_MESSAGE);
+    showWebAlert("File name " + SAFE_FILE_NAME_RULE_MESSAGE);
     return;
   }
 
@@ -5505,13 +6132,13 @@ function confirmRename() {
     if (xhr.status === 200) {
       window.location.reload();
     } else {
-      alert("Failed to rename: " + xhr.responseText);
+      showWebAlert("Failed to rename: " + xhr.responseText);
     }
     closeRenameModal();
   };
 
   xhr.onerror = function () {
-    alert("Failed to rename - network error");
+    showWebAlert("Failed to rename - network error");
     closeRenameModal();
   };
 
@@ -5586,7 +6213,7 @@ function openMoveModal(name, path) {
   document.getElementById("moveItemName").textContent = "📄 " + name;
   document.getElementById("moveItemPath").value = path;
   document.getElementById("moveDestPath").value = currentPath === "/" ? "/" : currentPath;
-  document.getElementById("moveModal").classList.add("open");
+  openWebModal("moveModal");
   loadMoveFolderOptions();
   setTimeout(() => {
     document.getElementById("moveDestPath").focus();
@@ -5594,7 +6221,7 @@ function openMoveModal(name, path) {
 }
 
 function closeMoveModal() {
-  document.getElementById("moveModal").classList.remove("open");
+  closeWebModal("moveModal");
 }
 
 function confirmMove() {
@@ -5602,7 +6229,7 @@ function confirmMove() {
   const destPath = normalizePath(document.getElementById("moveDestPath").value);
 
   if (!destPath) {
-    alert("Please enter a destination folder.");
+    showWebAlert("Please enter a destination folder.");
     return;
   }
 
@@ -5617,16 +6244,18 @@ function confirmMove() {
     if (xhr.status === 200) {
       window.location.reload();
     } else {
-      alert("Failed to move: " + xhr.responseText);
+      showWebAlert("Failed to move: " + xhr.responseText);
     }
     closeMoveModal();
   };
 
   xhr.onerror = function () {
-    alert("Failed to move - network error");
+    showWebAlert("Failed to move - network error");
     closeMoveModal();
   };
 
   xhr.send(formData);
 }
 hydrate();
+
+loadPlugins("files");

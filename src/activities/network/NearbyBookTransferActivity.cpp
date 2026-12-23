@@ -1,12 +1,15 @@
 #include "NearbyBookTransferActivity.h"
 
 #include <Arduino.h>
+#include <FilePublication.h>
 #include <FsHelpers.h>
 #include <GfxRenderer.h>
 #include <I18n.h>
+#include <LibraryBuilder.h>
 #include <Logging.h>
 #include <Memory.h>
 #include <SdCardFontSystem.h>
+#include <TransferWriteCheckpoint.h>
 
 #include <algorithm>
 #include <cstdio>
@@ -21,7 +24,9 @@
 #include "components/TouchActionButtons.h"
 #include "components/TouchHeaderBackButton.h"
 #include "components/UITheme.h"
+#include "components/UiAppHelpers.h"
 #include "fontIds.h"
+#include "util/BookCacheUtils.h"
 
 #if defined(ARDUINO_ARCH_ESP32) && !defined(SIMULATOR)
 #include <esp_system.h>
@@ -36,7 +41,6 @@ constexpr uint8_t BROADCAST_MAC[nearby::MAC_BYTES] = {0xff, 0xff, 0xff, 0xff, 0x
 constexpr uint8_t RESULT_OK = 0;
 constexpr uint8_t RESULT_FAILED = 1;
 constexpr uint8_t REJECT_USER = 1;
-constexpr uint8_t REJECT_STORAGE = 2;
 TouchActionButtons::Layout touchActionLayout(const Rect& screen, const uint8_t count) {
   constexpr int sideMargin = 24;
   constexpr int bottomMargin = 12;
@@ -135,6 +139,7 @@ void NearbyBookTransferActivity::onEnter() {
 }
 
 void NearbyBookTransferActivity::onExit() {
+  library::invalidateLibraryIndex();
   sourceFile_.close();
   receiveFile_.close();
   stopRadio();
@@ -253,9 +258,10 @@ void NearbyBookTransferActivity::handlePacket(const nearby::EspNowTransport::Eve
   if (mode_ == Mode::Send && packet.sessionId == sessionId_) {
     if (packet.type == nearby::PacketType::Advertise && (state_ == State::Discovering || state_ == State::DeviceList) &&
         packet.payloadLength >= 2 && packet.payloadLength <= CrossPointSettings::MAX_DEVICE_NAME_LENGTH) {
-      for (uint8_t i = 0; i < peerCount_; ++i) {
-        if (sameMac(peers_[i].mac, event.sourceMac.data())) return;
-      }
+      const auto peersEnd = peers_.begin() + peerCount_;
+      if (std::any_of(peers_.begin(), peersEnd,
+                      [&event](const Peer& peer) { return sameMac(peer.mac, event.sourceMac.data()); }))
+        return;
       if (peerCount_ >= MAX_PEERS) return;
       Peer& peer = peers_[peerCount_++];
       peer.mac = event.sourceMac;
@@ -357,8 +363,7 @@ void NearbyBookTransferActivity::handlePacket(const nearby::EspNowTransport::Eve
       sendAck();
       return;
     }
-    const size_t written = receiveFile_.write(packet.payload, packet.payloadLength);
-    if (written != packet.payloadLength ||
+    if (!FsHelpers::writeAndCheckpoint(receiveFile_, packet.payload, packet.payloadLength) ||
         !session_.acceptReceivedChunk(packet.sequence, static_cast<size_t>(packet.payloadLength))) {
       const uint8_t failed = RESULT_FAILED;
       sendPacket(nearby::PacketType::Result, peerMac_.data(), 0, &failed, 1);
@@ -387,6 +392,7 @@ void NearbyBookTransferActivity::handlePacket(const nearby::EspNowTransport::Eve
 }
 
 bool NearbyBookTransferActivity::acceptOffer(const bool keepBoth) {
+  replaceExisting_ = state_ == State::CollisionPrompt && !keepBoth;
   receivingScreenDrawn_.store(false, std::memory_order_release);
   acceptPending_ = false;
   setState(State::Validating);
@@ -402,23 +408,10 @@ bool NearbyBookTransferActivity::acceptOffer(const bool keepBoth) {
       return false;
     }
   }
-  uint64_t total = 0;
-  uint64_t used = 0;
-#ifndef SIMULATOR
-  total = Storage.totalBytes();
-  used = Storage.usedBytes();
-#endif
-  if (total > 0 && used <= total && offeredFileSize_ > total - used) {
-    const uint8_t reason = REJECT_STORAGE;
-    sendPacket(nearby::PacketType::Reject, peerMac_.data(), 0, &reason, 1);
-    setError(tr(STR_NEARBY_TRANSFER_NO_SPACE));
-    return false;
-  }
-  const std::string finalName = fileNameFromPath(finalPath_);
-  tempPath_ = joinPath(destinationFolder_, "." + finalName + ".crosssmudge-part");
-  backupPath_ = joinPath(destinationFolder_, "." + finalName + ".crosssmudge-backup");
-  if (Storage.exists(tempPath_.c_str())) Storage.remove(tempPath_.c_str());
-  if (!Storage.openFileForWrite(LOG_TAG, tempPath_, receiveFile_)) {
+  // Do not scan the entire FAT to estimate free space here. Each received
+  // chunk must be written in full before it is acknowledged or committed.
+  if (!FilePublication::stagePath(finalPath_, "nearby", tempPath_) ||
+      !Storage.openFileForWrite(LOG_TAG, tempPath_, receiveFile_)) {
     setError(tr(STR_NEARBY_TRANSFER_WRITE_FAILED));
     return false;
   }
@@ -498,22 +491,16 @@ bool NearbyBookTransferActivity::finishReceivedFile(const uint64_t expectedBytes
     setError(tr(STR_NEARBY_TRANSFER_WRITE_FAILED));
     return false;
   }
-  const bool replacing = Storage.exists(finalPath_.c_str());
-  if (replacing) {
-    if (Storage.exists(backupPath_.c_str())) Storage.remove(backupPath_.c_str());
-    if (!Storage.rename(finalPath_.c_str(), backupPath_.c_str())) {
-      Storage.remove(tempPath_.c_str());
-      setError(tr(STR_NEARBY_TRANSFER_REPLACE_FAILED));
-      return false;
-    }
-  }
-  if (!Storage.rename(tempPath_.c_str(), finalPath_.c_str())) {
-    if (replacing) Storage.rename(backupPath_.c_str(), finalPath_.c_str());
+  if (!FilePublication::publish(tempPath_.c_str(), finalPath_.c_str(), replaceExisting_)) {
     Storage.remove(tempPath_.c_str());
     setError(tr(STR_NEARBY_TRANSFER_REPLACE_FAILED));
     return false;
   }
-  if (replacing) Storage.remove(backupPath_.c_str());
+  if (!clearBookCachePreservingUserState(finalPath_, true)) {
+    LOG_ERR(LOG_TAG, "File received but cache refresh failed: %s", finalPath_.c_str());
+    setError(tr(STR_NEARBY_TRANSFER_WRITE_FAILED));
+    return false;
+  }
   ImageFolderIndex::invalidateForPath(finalPath_.c_str());
   sdFontSystem.markRegistryDirtyForPath(finalPath_.c_str());
   return true;
@@ -701,10 +688,11 @@ void NearbyBookTransferActivity::onRowEvent(const fui::ActionEvent& event, void*
 
 void NearbyBookTransferActivity::buildMenuScreen(UiApp::ScreenType& screen) {
   const auto& metrics = UITheme::getInstance().getMetrics();
-  screen.setContentMargin(
-      fui::Insets{static_cast<int16_t>(metrics.topPadding + TouchHeaderBackButton::height(metrics, mappedInput) +
-                                       metrics.verticalSpacing),
-                  0, static_cast<int16_t>(metrics.buttonHintsHeight + metrics.verticalSpacing), 0});
+  setUiContentMargin(
+      screen, renderer,
+      fui::Insets{
+          static_cast<int16_t>(TouchHeaderBackButton::contentTop(renderer, mappedInput) + metrics.verticalSpacing), 0,
+          static_cast<int16_t>(UITheme::getButtonHintsReserve(renderer) + metrics.verticalSpacing), 0});
 
   std::array<fui::ListItem, MAX_PEERS> items{};
   const int count = menuItemCount();
@@ -815,27 +803,29 @@ void NearbyBookTransferActivity::render(RenderLock&&) {
   renderer.clearScreen();
   bool drewReceivingScreen = false;
   const auto& metrics = UITheme::getInstance().getMetrics();
-  const int width = renderer.getScreenWidth();
-  const int height = renderer.getScreenHeight();
-  const Rect header{0, metrics.topPadding, width, TouchHeaderBackButton::height(metrics, mappedInput)};
+  const auto safe = UITheme::getInstance().getScreenSafeArea(renderer, true, false);
+  const int width = safe.width;
+  const int height = safe.height;
+  const int centerY = safe.y + safe.height / 2;
+  const Rect header = TouchHeaderBackButton::headerRect(renderer, mappedInput);
   if (mappedInput.hasTouchHardware()) {
     TouchHeaderBackButton::draw(renderer, uiTarget_, header, tr(STR_NEARBY_BOOK_TRANSFER), false);
   } else {
     GUI.drawHeader(renderer, header, tr(STR_NEARBY_BOOK_TRANSFER));
   }
 
-  const Rect textArea{metrics.contentSidePadding, 0, width - metrics.contentSidePadding * 2, height};
-  auto centered = [this, height, textArea](const char* text, const int offset = 0, const int font = UI_10_FONT_ID) {
-    UITheme::drawCenteredWrappedTextAtCenter(renderer, textArea, font, height / 2 + offset, text, 2, true,
+  const Rect textArea{safe.x + metrics.contentSidePadding, safe.y, width - metrics.contentSidePadding * 2, height};
+  auto centered = [this, centerY, textArea](const char* text, const int offset = 0, const int font = UI_10_FONT_ID) {
+    UITheme::drawCenteredWrappedTextAtCenter(renderer, textArea, font, centerY + offset, text, 2, true,
                                              offset == 0 ? EpdFontFamily::BOLD : EpdFontFamily::REGULAR);
   };
-  auto centeredWrapped = [this, height, textArea](const char* text, const int offset, const int maxLines,
-                                                  const int font = UI_10_FONT_ID) {
-    UITheme::drawCenteredWrappedTextAtCenter(renderer, textArea, font, height / 2 + offset, text, maxLines);
+  auto centeredWrapped = [this, centerY, textArea](const char* text, const int offset, const int maxLines,
+                                                   const int font = UI_10_FONT_ID) {
+    UITheme::drawCenteredWrappedTextAtCenter(renderer, textArea, font, centerY + offset, text, maxLines);
   };
   uiReady_ = false;
   if (isMenuState()) {
-    app_.render();
+    renderUiApp(app_, uiTarget_);
     uiReady_ = true;
   } else if (state_ == State::Listening) {
     centered(tr(STR_NEARBY_TRANSFER_LISTENING));
@@ -862,7 +852,7 @@ void NearbyBookTransferActivity::render(RenderLock&&) {
     drewReceivingScreen = state_ == State::Receiving;
     const uint64_t scale = std::max<uint64_t>(1, session_.totalBytes() / 10000 + 1);
     GUI.drawProgressBar(renderer,
-                        Rect{metrics.contentSidePadding, height / 2 + 10, width - metrics.contentSidePadding * 2,
+                        Rect{safe.x + metrics.contentSidePadding, centerY + 10, width - metrics.contentSidePadding * 2,
                              metrics.progressBarHeight},
                         static_cast<size_t>(session_.transferredBytes() / scale),
                         static_cast<size_t>(session_.totalBytes() / scale));

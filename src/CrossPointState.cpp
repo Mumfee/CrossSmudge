@@ -4,6 +4,7 @@
 #include <Logging.h>
 #include <PersistableStore.h>
 #include <Serialization.h>
+#include <uzlib.h>
 
 #include <algorithm>
 #include <mutex>
@@ -13,6 +14,17 @@ constexpr uint8_t STATE_FILE_VERSION = 5;
 constexpr char STATE_FILE_BIN[] = "/.crosspoint/state.bin";
 constexpr char STATE_FILE_JSON[] = "/.crosspoint/state.json";
 constexpr char STATE_FILE_BAK[] = "/.crosspoint/state.bin.bak";
+
+// Hash the existing JSON snapshot without retaining another serialized copy.
+class StateCrcWriter {
+ public:
+  uint32_t crc = 0;
+  size_t write(uint8_t value) { return write(&value, 1); }
+  size_t write(const uint8_t* data, size_t length) {
+    crc = uzlib_crc32(data, static_cast<unsigned int>(length), crc);
+    return length;
+  }
+};
 }  // namespace
 
 bool CrossPointState::isRecentSleep(uint16_t idx, uint8_t checkCount) const {
@@ -58,18 +70,34 @@ bool CrossPointState::saveToFile() const {
   std::lock_guard<std::mutex> stateLock(_mutex);
   JsonDocument doc;
   toJson(doc);
-  return PersistableStoreBase::writeDocToFile(STATE_FILE_JSON, doc);
+  if (doc.overflowed()) {
+    LOG_ERR("CPS", "Incomplete state snapshot");
+    return false;
+  }
+  StateCrcWriter checksum;
+  serializeJson(doc, checksum);
+  if (lastSavedCrcValid && checksum.crc == lastSavedCrc && Storage.exists(STATE_FILE_JSON)) return true;
+
+  if (!PersistableStoreBase::writeDocToFile(STATE_FILE_JSON, doc)) {
+    lastSavedCrcValid = false;
+    return false;
+  }
+  lastSavedCrc = checksum.crc;
+  lastSavedCrcValid = true;
+  return true;
 }
 
 bool CrossPointState::loadFromFile() {
-  // Try JSON first
-  if (Storage.exists(STATE_FILE_JSON)) {
+  {
     std::lock_guard<std::mutex> storeLock(storeMutex);
+    lastSavedCrcValid = false;
+    // Try JSON first. A reload invalidates the remembered on-disk snapshot.
     JsonDocument doc;
     if (PersistableStoreBase::readDocFromFile(STATE_FILE_JSON, doc)) {
       std::lock_guard<std::mutex> stateLock(_mutex);
       return fromJson(doc.as<JsonVariantConst>());
     }
+    if (hasStoreFile(STATE_FILE_JSON)) return false;
   }
 
   // Fall back to binary migration
@@ -92,6 +120,7 @@ bool CrossPointState::loadFromFile() {
 void CrossPointState::toJson(JsonDocument& doc) const {
   doc["openEpubPath"] = openEpubPath;
   doc["favoriteSleepImagePath"] = favoriteSleepImagePath;
+  doc["chargePreparationFolder"] = chargePreparationFolder;
   doc["preferredSleepFolderPath"] = preferredSleepFolderPath;
   JsonArray recentArr = doc["recentSleepImages"].to<JsonArray>();
   for (int i = 0; i < SLEEP_RECENT_COUNT; i++) recentArr.add(recentSleepImages[i]);
@@ -111,6 +140,8 @@ void CrossPointState::toJson(JsonDocument& doc) const {
   doc["showBootScreen"] = showBootScreen;
   doc["quickLockResumePending"] = quickLockResumePending;
   doc["quickLockRestoreFrontlight"] = quickLockRestoreFrontlight;
+  doc["releaseNotesSeen"] = releaseNotesSeen;
+  doc["releaseNotesUpdateTried"] = releaseNotesUpdateTried;
   doc["pendingOverlayOrigin"] = static_cast<uint8_t>(pendingOverlayResume.origin);
   doc["pendingOverlayType"] = static_cast<uint8_t>(pendingOverlayResume.overlay);
   doc["pendingOverlayTab"] = pendingOverlayResume.tab;
@@ -118,6 +149,8 @@ void CrossPointState::toJson(JsonDocument& doc) const {
   doc["pendingOverlaySelection"] = pendingOverlayResume.selectedIndex;
   doc["pendingOverlayScroll"] = pendingOverlayResume.scrollPosition;
   doc["pendingOverlayBookPath"] = pendingOverlayResume.bookPath;
+  doc["pendingOverlayFileBrowserPath"] = pendingOverlayResume.fileBrowserPath;
+  doc["pendingOverlayLibraryQuery"] = pendingOverlayResume.libraryQuery;
   doc["pendingOverlayReturnHome"] = pendingOverlayResume.returnHomeAfterReaderFlow;
   doc["pendingOverlayReaderOrientation"] = pendingOverlayResume.readerOrientation;
   doc["pendingOverlayPreserveReaderOrientation"] = pendingOverlayResume.preserveReaderOrientation;
@@ -126,6 +159,7 @@ void CrossPointState::toJson(JsonDocument& doc) const {
 bool CrossPointState::fromJson(JsonVariantConst doc) {
   openEpubPath = doc["openEpubPath"] | "";
   favoriteSleepImagePath = doc["favoriteSleepImagePath"] | "";
+  chargePreparationFolder = doc["chargePreparationFolder"] | "";
   preferredSleepFolderPath = doc["preferredSleepFolderPath"] | "";
   std::fill_n(recentSleepImages, SLEEP_RECENT_COUNT, static_cast<uint16_t>(0));
   JsonArrayConst recentArr = doc["recentSleepImages"];
@@ -164,14 +198,18 @@ bool CrossPointState::fromJson(JsonVariantConst doc) {
   showBootScreen = doc["showBootScreen"] | true;
   quickLockResumePending = doc["quickLockResumePending"] | false;
   quickLockRestoreFrontlight = doc["quickLockRestoreFrontlight"] | false;
+  releaseNotesSeen = doc["releaseNotesSeen"] | static_cast<uint16_t>(0);
+  releaseNotesUpdateTried = doc["releaseNotesUpdateTried"] | static_cast<uint16_t>(0);
   pendingOverlayResume.origin =
       static_cast<PendingOverlayOrigin>(doc["pendingOverlayOrigin"] | static_cast<uint8_t>(0));
   pendingOverlayResume.overlay = static_cast<PendingOverlayType>(doc["pendingOverlayType"] | static_cast<uint8_t>(0));
   pendingOverlayResume.tab = doc["pendingOverlayTab"] | static_cast<uint8_t>(0);
   pendingOverlayResume.pane = doc["pendingOverlayPane"] | static_cast<uint8_t>(0);
-  pendingOverlayResume.selectedIndex = doc["pendingOverlaySelection"] | static_cast<int16_t>(0);
-  pendingOverlayResume.scrollPosition = doc["pendingOverlayScroll"] | static_cast<int16_t>(0);
+  pendingOverlayResume.selectedIndex = doc["pendingOverlaySelection"] | static_cast<int32_t>(0);
+  pendingOverlayResume.scrollPosition = doc["pendingOverlayScroll"] | static_cast<int32_t>(0);
   pendingOverlayResume.bookPath = doc["pendingOverlayBookPath"] | "";
+  pendingOverlayResume.fileBrowserPath = doc["pendingOverlayFileBrowserPath"] | "";
+  pendingOverlayResume.libraryQuery = doc["pendingOverlayLibraryQuery"] | "";
   pendingOverlayResume.returnHomeAfterReaderFlow = doc["pendingOverlayReturnHome"] | false;
   pendingOverlayResume.readerOrientation = doc["pendingOverlayReaderOrientation"] | static_cast<uint8_t>(0);
   pendingOverlayResume.preserveReaderOrientation = doc["pendingOverlayPreserveReaderOrientation"] | false;

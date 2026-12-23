@@ -1,5 +1,6 @@
 #include "activities/apps/lua/LuaRunner.h"
 
+#include <AppVersion.h>
 #include <ArduinoJson.h>
 #include <HalClock.h>
 #include <HalStorage.h>
@@ -1963,11 +1964,7 @@ int LuaRunner::l_isPreventSleep(lua_State* L) {
 }
 
 int LuaRunner::l_getVersion(lua_State* L) {
-#ifdef CROSSSMUDGE_VERSION
-  lua_pushstring(L, CROSSSMUDGE_VERSION);
-#else
-  lua_pushliteral(L, "unknown");
-#endif
+  lua_pushstring(L, AppVersion::version());
   return 1;
 }
 

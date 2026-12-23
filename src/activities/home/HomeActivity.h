@@ -1,5 +1,6 @@
 #pragma once
 #include <HalDisplay.h>
+#include <ScreenInsets.h>
 
 #include <array>
 #include <functional>
@@ -13,6 +14,7 @@
 #include "activities/Activity.h"
 #include "activities/reader/BookReadingStats.h"
 #include "activities/reader/GlobalReadingStats.h"
+#include "components/CoverGridHomeUi.h"
 #include "components/OptionPopup.h"
 #include "util/ButtonNavigator.h"
 
@@ -28,9 +30,18 @@ class HomeActivity final : public Activity {
   static constexpr int kMaxCachedBooks = 3;
 
  private:
+#ifdef SIMULATOR
+  friend struct BookmarkListSmokeTest;
+  friend struct EpubReaderCompletionSmokeTest;
+  friend struct PluginCatalogSmokeTest;
+  friend struct ScreenCalibrationSmokeTest;
+#endif
   ButtonNavigator buttonNavigator;
+  std::unique_ptr<CoverGridHomeUi> coverGridUi;
+  bool gridHasContinueReading = false;
   int selectorIndex = 0;
   int lastCarouselBookIndex = 0;  // remembered position when leaving carousel row
+  int heldCoverIndex = -1;
   int carouselCoverTouchDownIndex = -1;
   bool carouselCoverTouchDownWasSelected = false;
   // Touch menus use a momentary pressed state. Keep it separate from the
@@ -38,14 +49,13 @@ class HomeActivity final : public Activity {
   int carouselMenuTouchDownIndex = -1;
   bool recentsLoading = false;
   bool recentsLoaded = false;
-  bool firstRenderDone = false;
   // Silent restarts keep the panel's previous frame. The first Home paint may
   // need a clean waveform so X4 panels do not diff against a WiFi screen.
   HalDisplay::RefreshMode initialRefreshMode = HalDisplay::FAST_REFRESH;
   bool hasReadingStats = false;
   bool hasBookmarks = false;
   bool hasClippings = false;
-  bool hasOpdsServers = false;
+  bool hasPlugins = false;
   bool minimalMenuOpen = false;
   bool minimalSuppressInitialFrontRelease = false;
   bool homeBookSwapLongPressHandled = false;
@@ -86,18 +96,24 @@ class HomeActivity final : public Activity {
   bool carouselFramesReady = false;
   bool carouselFramesInverted = false;
   bool carouselWarmupPending = false;
+  ScreenInsets insetsBeforeFrontlightPanel;
+  uint8_t themeBeforeFrontlightPanel = 0;
+  uint8_t scaleBeforeFrontlightPanel = 0;
+  uint32_t filenameFontBeforeFrontlightPanel = 0;
+  uint8_t statusSizeBeforeFrontlightPanel = 0;
 
   std::vector<RecentBook> recentBooks;
   const HomeMenuItem initialMenuItem;
   std::string initialBookPath;
 
-  void onSelectBook(const std::string& path);
-  void onFileBrowserOpen();
+  void openHomeBook(const std::string& path);
+  static void onFileBrowserOpen();
+  static void onMinimalBrowseOpen();
   void onContinueReading();
-  void onRecentsOpen();
-  void onSettingsOpen();
-  void onFileTransferOpen();
-  void onOpdsBrowserOpen();
+  static void onLibraryOpen();
+  static void onSettingsOpen();
+  static void onFileTransferOpen();
+  static void onPluginsOpen();
   void onReadingStatsOpen();
   void onSavedItemsOpen();
   void onApplicationsOpen();
@@ -108,24 +124,27 @@ class HomeActivity final : public Activity {
   void freeCoverBuffer();     // Free the stored cover buffer
   void invalidateCoverCache();
   void invalidatePolarityMismatchedCaches();
-  bool preRenderCarouselFrames(bool showProgressPopup = false);
+  void preRenderCarouselFrames();
   void freeCarouselFrames();
   bool allocateCarouselFrameSlots(int targetFrameCount);
-  bool buildCarouselCacheFile(const std::string& cacheKey, uint64_t cacheKeyHash, int bookCount,
-                              bool showProgressPopup = false);
+  bool saveCarouselFrameToDisk(uint64_t cacheKeyHash, int bookCount, int bookIdx, int slotIdx);
   bool loadCarouselFrameFromDisk(uint64_t cacheKeyHash, int bookCount, int bookIdx, int slotIdx);
-  int chooseCarouselEvictionSlot(int centerIdx, int bookCount,
-                                 std::optional<int> protectedBookIdx = std::nullopt) const;
-  void renderCarouselFrameToCurrentBuffer(int bookIdx, BookReadingStats* outStats, float* outProgressPercent,
-                                          bool* outUsedCachedStats);
+  static int chooseCarouselEvictionSlot(int centerIdx, int bookCount,
+                                        std::optional<int> protectedBookIdx = std::nullopt);
+  void renderCarouselFrameToCurrentBuffer(int bookIdx);
   void renderCarouselFrame(int bookIdx, int slotIdx);
-  void updateSlidingWindowCache(int centerIdx, int bookCount);
   int getHighlightedBookIndex() const;
   int getVisibleRecentBookCount() const;
   bool canSwapHomeBook() const;
   void showNextRecentBookOnHome();
-  void updateHighlightedBookContext(bool allowEpubLoad = true);
+  void updateHighlightedBookContext(bool allowChapterTitleRead = true);
   void loadRecentBooks(int maxBooks);
+  // Returns true when Home needs a repaint for new artwork or to clear progress.
+  bool loadCoverGridThumbnails();
+  void activateCoverGridSelection();
+  bool handleCoverLongPress();
+  void showBookActionMenu(int index);
+  void reloadAfterBookAction(const std::string& bookPath);
   void loadAllBookStats();
   void loadRecentCovers(int coverHeight);
 
@@ -149,6 +168,6 @@ class HomeActivity final : public Activity {
   std::string getCurrentBookPath() const override;
   std::string getCurrentBookTitle() const override;
   std::unique_ptr<Activity> createFrontlightReadingStatsActivity() override;
+  void onFrontlightPanelOpened() override;
   void onFrontlightPanelClosed() override;
-  bool handleFrontlightPanelResult(const FrontlightPanelResult& result) override;
 };

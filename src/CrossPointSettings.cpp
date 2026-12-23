@@ -9,7 +9,9 @@
 #include <Logging.h>
 #include <ObfuscationUtils.h>
 #include <PersistableStore.h>
+#include <ScalableBuiltins.h>
 #include <Serialization.h>
+#include <WifiTransmitPower.h>
 
 #include <algorithm>
 #include <cstring>
@@ -23,7 +25,19 @@
 #include "SettingsList.h"
 #include "fontIds.h"
 #include "util/FrontlightSchedule.h"
+#include "util/PluginLocations.h"
+#include "util/ReaderStatusBarJson.h"
 #include "util/TwoFingerSwipe.h"
+
+bool CrossPointSettings::fadingFixSupported() {
+  const auto board = BoardConfig::ACTIVE.board;
+  if (board == BoardConfig::Board::XteinkX4 || board == BoardConfig::Board::XteinkX3) return true;
+#ifndef SIMULATOR
+  return board == BoardConfig::Board::XteinkX3Uc8279;
+#else
+  return false;
+#endif
+}
 
 void readAndValidate(FsFile& file, uint8_t& member, const uint8_t maxValue) {
   uint8_t tempValue;
@@ -37,6 +51,7 @@ namespace {
 constexpr uint8_t SETTINGS_FILE_VERSION = 2;
 constexpr char SETTINGS_FILE_BIN[] = "/.crosspoint/settings.bin";
 constexpr char SETTINGS_FILE_JSON[] = "/.crosspoint/crosssmudge-settings.json";
+constexpr char SETTINGS_FILE_JSON_BAK[] = "/.crosspoint/crosssmudge-settings.json.bak";
 constexpr char LEGACY_SETTINGS_FILE_JSON[] = "/.crosspoint/settings.json";
 constexpr char SETTINGS_FILE_BAK[] = "/.crosspoint/settings.bin.bak";
 constexpr char LANG_FILE_BIN[] = "/.crosspoint/language.bin";
@@ -59,18 +74,13 @@ constexpr uint8_t SLEEP_SCREEN_STORAGE_ORDER[] = {
     static_cast<uint8_t>(CrossPointSettings::QUICK_RESUME),
     static_cast<uint8_t>(CrossPointSettings::MINIMAL_STATS_SLEEP),
     static_cast<uint8_t>(CrossPointSettings::DASHBOARD_SLEEP),
+    static_cast<uint8_t>(CrossPointSettings::COVER_OVERLAY),
 };
 constexpr uint8_t SLEEP_SCREEN_STORAGE_ORDER_COUNT =
     sizeof(SLEEP_SCREEN_STORAGE_ORDER) / sizeof(SLEEP_SCREEN_STORAGE_ORDER[0]);
 static_assert(SLEEP_SCREEN_STORAGE_ORDER_COUNT == CrossPointSettings::SLEEP_SCREEN_MODE_COUNT,
               "Update sleep screen persisted-value mapping when adding modes");
 constexpr CrossPointSettings::FONT_SIZE READER_FONT_SIZE_STORAGE_ORDER[] = {
-    CrossPointSettings::TINY,
-    CrossPointSettings::SMALL,
-    CrossPointSettings::MEDIUM,
-    CrossPointSettings::LARGE,
-};
-constexpr CrossPointSettings::FONT_SIZE READER_FONT_SIZE_CYCLE_ORDER[] = {
     CrossPointSettings::TINY,
     CrossPointSettings::SMALL,
     CrossPointSettings::MEDIUM,
@@ -126,6 +136,7 @@ CrossPointSettings::FONT_SIZE firstAvailableReaderFontSize() {
   return (it != std::end(READER_FONT_SIZE_STORAGE_ORDER)) ? *it : CrossPointSettings::TINY;
 }
 
+#if !CROSSINK_SCALABLE_FONTS
 int getFallbackReaderFontIdForFamily(const CrossPointSettings::FONT_FAMILY family) {
   switch (family) {
     case CrossPointSettings::BITTER:
@@ -135,6 +146,8 @@ int getFallbackReaderFontIdForFamily(const CrossPointSettings::FONT_FAMILY famil
       return LEXENDDECA_10_FONT_ID;
   }
 }
+
+#endif
 
 // Convert legacy front button layout into explicit logical->hardware mapping.
 void applyLegacyFrontButtonLayout(CrossPointSettings& settings) {
@@ -165,6 +178,14 @@ void applyLegacyFrontButtonLayout(CrossPointSettings& settings) {
       settings.frontButtonRight = CrossPointSettings::FRONT_HW_RIGHT;
       break;
   }
+}
+
+// Hide Battery % (Never / In Reader / Always) predates per-bar battery styles.
+// In Reader hid the percentage only in reader bars, so the UI header kept it.
+ReaderStatusBarBatteryStyle legacyBatteryStyle(const uint8_t hideBatteryPercentage, const bool displayBar) {
+  const bool hidden = displayBar ? hideBatteryPercentage == CrossPointSettings::HIDE_ALWAYS
+                                 : hideBatteryPercentage != CrossPointSettings::HIDE_NEVER;
+  return hidden ? ReaderStatusBarBatteryStyle::IconOnly : ReaderStatusBarBatteryStyle::IconAndPercent;
 }
 
 void applyLegacyStatusBarSettings(CrossPointSettings& settings) {
@@ -231,7 +252,10 @@ bool isValidQuickActionSlot(const uint8_t action) {
   return action < CrossPointSettings::QUICK_ACTION_SLOT_ACTION_COUNT ||
          action == CrossPointSettings::TOGGLE_HOME_BUTTON_IN_READER ||
          action == CrossPointSettings::TOGGLE_FRONTLIGHT || action == CrossPointSettings::TOGGLE_TOUCHSCREEN ||
-         action == CrossPointSettings::PREVIOUS_PAGE || action == CrossPointSettings::NEARBY_POSITION_SYNC;
+         action == CrossPointSettings::PREVIOUS_PAGE || action == CrossPointSettings::NEARBY_POSITION_SYNC ||
+         action == CrossPointSettings::LIBRARY || action == CrossPointSettings::HOME_READER ||
+         action == CrossPointSettings::BACK_HOME || action == CrossPointSettings::SELECT_CHAPTER ||
+         action == CrossPointSettings::TOGGLE_PAGE_TURN_GESTURES || action == CrossPointSettings::ROTATE_FLIP;
 }
 
 uint8_t migrateTiltDirectionValue(const uint8_t direction) {
@@ -245,6 +269,8 @@ uint8_t migrateTiltDirectionValue(const uint8_t direction) {
 const char* CrossPointSettings::getDefaultDeviceName() {
 #if (defined(FREEINK_DEVICE_X4CLASSIC) && FREEINK_DEVICE_X4CLASSIC) || defined(SIMULATOR_DEVICE_X4_CLASSIC)
   return "X4 Classic";
+#elif defined(FREEINK_DEVICE_EEGO_A4) && FREEINK_DEVICE_EEGO_A4
+  return "Crossink EEGO A4";
 #endif
   if (BoardConfig::isSticky()) return "Sticky";
   if (BoardConfig::isX4Pro()) return "CrossSmudge X4 Pro";
@@ -277,6 +303,10 @@ bool CrossPointSettings::isTwoFingerSwipeActionAvailable(const uint8_t action, c
                                                          const bool hasColorTemperature) {
   switch (static_cast<TWO_FINGER_SWIPE_ACTION>(action)) {
     case TWO_FINGER_SWIPE_NOT_SET:
+    case TWO_FINGER_SWIPE_BACK_HOME:
+    case TWO_FINGER_SWIPE_HOME_READER:
+    case TWO_FINGER_SWIPE_SELECT_CHAPTER:
+    case TWO_FINGER_SWIPE_TOGGLE_PAGE_TURN_GESTURES:
     case TWO_FINGER_SWIPE_NEXT_CHAPTER:
     case TWO_FINGER_SWIPE_PREVIOUS_CHAPTER:
     case TWO_FINGER_SWIPE_INCREASE_FONT_SIZE:
@@ -342,6 +372,14 @@ void CrossPointSettings::validateReaderFrontButtonMapping(CrossPointSettings& se
 }
 
 uint8_t CrossPointSettings::defaultUiScale() { return UI_SCALE_SMALL; }
+
+uint8_t CrossPointSettings::defaultIndexingMethod() {
+#if FREEINK_MCU_S3
+  return INDEXING_INCREMENTAL;
+#else
+  return INDEXING_FULL_SECTION;
+#endif
+}
 
 uint8_t CrossPointSettings::sleepTimeoutEnumToMinutes(const uint8_t legacyValue) {
   switch (legacyValue) {
@@ -439,8 +477,8 @@ uint16_t CrossPointSettings::getReadingIdleTimeThresholdSeconds() const {
 
 void CrossPointSettings::toJson(JsonDocument& doc) const {
   std::lock_guard<std::mutex> lock(_mutex);
-  for (const auto& info : getBaseSettingsList()) {
-    if (!info.key || (!info.valuePtr && !info.value16Ptr && !info.stringOffset)) continue;
+  forEachBaseSetting([&](const SettingInfo& info) {
+    if (!info.key || (!info.valuePtr && !info.value16Ptr && !info.stringOffset)) return;
     if (info.stringOffset) {
       const char* value = reinterpret_cast<const char*>(this) + info.stringOffset;
       if (info.obfuscated) {
@@ -457,8 +495,37 @@ void CrossPointSettings::toJson(JsonDocument& doc) const {
       if (isSleepScreenSetting(info)) value = sleepScreenModeToStorage(value);
       doc[info.key] = value;
     }
-  }
+  });
 
+  // Images is a combined UI choice; retain the original persisted pair for compatibility.
+  doc["imageRendering"] = imageRendering;
+  doc["imageGrayscale"] = imageGrayscale;
+
+  JsonArray displaySlots = doc["displayStatusBar"].to<JsonArray>();
+  for (const auto item : displayStatusBar.slots) displaySlots.add(static_cast<uint8_t>(item));
+  doc["displayBatteryStyle"] = static_cast<uint8_t>(displayStatusBar.batteryStyle);
+
+  JsonObject bars = doc["readerStatusBars"].to<JsonObject>();
+  bars["version"] = 1;
+  writeReaderStatusBarJson(bars["top"].to<JsonObject>(), topReaderStatusBar);
+  writeReaderStatusBarJson(bars["bottom"].to<JsonObject>(), bottomReaderStatusBar);
+  bars["xtcMode"] = xtcStatusBarMode;
+  bars["legacyXtcTopUsesBottom"] = legacyXtcTopUsesBottom != 0;
+
+  // Library-local choices stay out of the settings catalog and Web Settings.
+  doc["librarySortMethod"] = librarySortMethod;
+  doc["librarySortDescending"] = librarySortDescending;
+  doc["libraryListExpanded"] = libraryListExpanded;
+  doc["recentBooksView"] = recentBooksView;
+  doc["libraryShowSeries"] = libraryShowSeries;
+  doc["libraryShowGenre"] = libraryShowGenre;
+  doc["libraryShowEpub"] = libraryShowEpub;
+  doc["libraryShowXtc"] = libraryShowXtc;
+  doc["libraryShowTxt"] = libraryShowTxt;
+  doc["libraryShowMarkdown"] = libraryShowMarkdown;
+  doc["libraryHideFinishedBooks"] = libraryHideFinishedBooks;
+
+  doc["disablePageTurnGestures"] = disablePageTurnGestures;
   doc["frontButtonBack"] = frontButtonBack;
   doc["frontButtonConfirm"] = frontButtonConfirm;
   doc["frontButtonLeft"] = frontButtonLeft;
@@ -477,15 +544,31 @@ void CrossPointSettings::toJson(JsonDocument& doc) const {
     quickActionSlotsJson.add(action);
   }
   doc["quickActionsTrigger"] = quickActionsTrigger;
-  doc["language"] = (language < getLanguageCount()) ? LANGUAGE_CODES[language] : "EN";
+  doc["filenameFallbackFont"] = filenameFallbackFont;
+  doc["language"] = languageCode;
+  doc["languageCacheGeneration"] = languageCacheGeneration;
   if (keyboardLayouts != 0) doc["keyboardLayouts"] = keyboardLayouts;
   doc["tiltPageTurnDirectionSchema"] = TILT_DIRECTION_SCHEMA_CURRENT;
   doc["clockDateHasBeenSynced"] = clockDateHasBeenSynced;
   doc["screenInverted"] = screenInverted;
+  if (darkModeAppliedBoundary != 0) doc["darkModeAppliedBoundary"] = darkModeAppliedBoundary;
+  doc["pluginsEnabled"] = pluginsEnabled;
+  doc["pluginHubPromptHidden"] = pluginHubPromptHidden;
+}
+
+bool CrossPointSettings::slideSwitchControlsDarkMode() const {
+#if FREEINK_DEVICE_PICCO
+  return gpio.hasToggleSwitch() && slideSwitchAction == static_cast<uint8_t>(SlideSwitchAction::NightMode);
+#else
+  return false;
+#endif
 }
 
 bool CrossPointSettings::fromJson(JsonVariantConst doc, bool importingCrossPoint) {
   std::lock_guard<std::mutex> lock(_mutex);
+  // Old settings files must not retain a previously selected runtime override.
+  wifiTransmitPower = 0;
+  batteryLogging = 0;
   bool needsResave = false;
   auto clamp = [](const uint8_t value, const uint8_t maxValue, const uint8_t fallback) {
     return value < maxValue ? value : fallback;
@@ -497,16 +580,17 @@ bool CrossPointSettings::fromJson(JsonVariantConst doc, bool importingCrossPoint
       ((doc["tiltPageTurnDirectionSchema"] | static_cast<uint8_t>(1)) < TILT_DIRECTION_SCHEMA_CURRENT);
   if (doc["statusBarChapterPageCount"].isNull()) applyLegacyStatusBarSettings(*this);
   screenInverted = clamp(doc["screenInverted"] | screenInverted, 2, screenInverted);
+  darkModeAppliedBoundary = doc["darkModeAppliedBoundary"] | uint64_t{0};
 
-  for (const auto& info : getBaseSettingsList()) {
-    if (!info.key || (!info.valuePtr && !info.value16Ptr && !info.stringOffset)) continue;
+  forEachBaseSetting([&](const SettingInfo& info) {
+    if (!info.key || (!info.valuePtr && !info.value16Ptr && !info.stringOffset)) return;
     if (info.stringOffset) {
       char* destination = reinterpret_cast<char*>(this) + info.stringOffset;
       if (info.stringMaxLen == 0) {
         LOG_ERR("CPS", "Misconfigured SettingInfo: stringMaxLen is 0 for key '%s'", info.key);
         destination[0] = '\0';
         needsResave = true;
-        continue;
+        return;
       }
       const std::string fieldDefault = destination;
       std::string value;
@@ -541,7 +625,7 @@ bool CrossPointSettings::fromJson(JsonVariantConst doc, bool importingCrossPoint
         destination[0] = '\0';
         needsResave = true;
       }
-      continue;
+      return;
     }
 
     if (info.value16Ptr) {
@@ -551,11 +635,26 @@ bool CrossPointSettings::fromJson(JsonVariantConst doc, bool importingCrossPoint
         value = std::clamp(value, info.valueRange.min, info.valueRange.max);
       }
       this->*(info.value16Ptr) = value;
-      continue;
+      return;
     }
 
-    const uint8_t fieldDefault = this->*(info.valuePtr);
-    uint8_t value = doc[info.key] | fieldDefault;
+    // Missing keys in older exports restore the original status font size and
+    // bidirectional tilt behavior, even if this session changed them.
+    // Sensitivity also restores Normal for older exports and invalid values.
+    const uint8_t fieldDefault = info.valuePtr == &CrossPointSettings::displayStatusBarTextSize ||
+                                         info.valuePtr == &CrossPointSettings::tiltNextPageOnly
+                                     ? 0
+                                     : this->*(info.valuePtr);
+    const uint8_t importDefault = info.valuePtr == &CrossPointSettings::tiltSensitivity
+                                      ? static_cast<uint8_t>(TiltSensitivity::NORMAL)
+                                      : fieldDefault;
+    uint8_t value = doc[info.key] | importDefault;
+    // CrossPoint stores normal spacing as 100%; CrossInk stores it as level 0.
+    // Keep native CrossInk levels intact, including files at the legacy path.
+    if (importingCrossPoint && info.valuePtr == &CrossPointSettings::wordSpacing && value == 100) {
+      value = 0;
+      needsResave = true;
+    }
     if (strcmp(info.key, "sdFontSizeRange") == 0 && value == SD_FONT_RANGE_NO_EMOJI_LEGACY) {
       value = SD_FONT_RANGE_ALL;
       needsResave = true;
@@ -566,7 +665,7 @@ bool CrossPointSettings::fromJson(JsonVariantConst doc, bool importingCrossPoint
       value = sleepScreenStorageToMode(storedValue);
       if (sleepScreenModeToStorage(value) != storedValue) needsResave = true;
       this->*(info.valuePtr) = value;
-      continue;
+      return;
     }
     if (strcmp(info.key, "fontSize") == 0 && !doc["fontSize"].isNull() && value < MIN_READER_FONT_POINT_SIZE) {
       if (doc["sdFontFamilyName"].is<const char*>() && doc["sdFontFamilyName"].as<const char*>()[0] != '\0') {
@@ -579,7 +678,7 @@ bool CrossPointSettings::fromJson(JsonVariantConst doc, bool importingCrossPoint
                !(strcmp(info.key, "fontSize") == 0 && doc["sdFontFamilyName"].is<const char*>() &&
                  doc["sdFontFamilyName"].as<const char*>()[0] != '\0' && value >= MIN_READER_FONT_POINT_SIZE) &&
                !isEnumRawValueAllowed(info, value)) {
-      value = defaultEnumRawValue(info, fieldDefault);
+      value = defaultEnumRawValue(info, importDefault);
       needsResave = true;
     } else if (info.type == SettingType::TOGGLE) {
       value = clamp(value, 2, fieldDefault);
@@ -587,7 +686,104 @@ bool CrossPointSettings::fromJson(JsonVariantConst doc, bool importingCrossPoint
       value = std::clamp(value, static_cast<uint8_t>(info.valueRange.min), static_cast<uint8_t>(info.valueRange.max));
     }
     this->*(info.valuePtr) = value;
+  });
+
+  // The dynamic Images setting is intentionally absent from the generic field loop.
+  imageRendering = clamp(doc["imageRendering"] | imageRendering, IMAGE_RENDERING_COUNT, imageRendering);
+  imageGrayscale = clamp(doc["imageGrayscale"] | imageGrayscale, 2, imageGrayscale);
+
+  // Retire the old blanket touch gate. Its saved value must not leave hidden restrictions.
+  disablePageTurnGestures = clamp(doc["disablePageTurnGestures"] | uint8_t{0}, 2, 0);
+  if (!doc["touchReaderControls"].isNull()) needsResave = true;
+  const uint8_t legacyFront =
+      clamp(doc["longPressButtonBehavior"] | uint8_t{OFF}, LONG_PRESS_BUTTON_BEHAVIOR_COUNT, OFF);
+  const auto frontAction = [&](bool left) -> uint8_t {
+    switch (legacyFront) {
+      case CHAPTER_SKIP:
+        return left ? SIDE_PREVIOUS_CHAPTER : SIDE_NEXT_CHAPTER;
+      case FONT_SIZE_CHANGE:
+        return left ? SIDE_DECREASE_FONT : SIDE_INCREASE_FONT;
+      case ORIENTATION_CHANGE:
+        return left ? SIDE_ROTATE_CLOCKWISE : SIDE_ROTATE_COUNTERCLOCKWISE;
+      case ORIENTATION_FLIP:
+        return SIDE_ROTATE_FLIP;
+      default:
+        return IGNORE;
+    }
+  };
+  if (doc["frontButtonLeftLong"].isNull()) {
+    frontButtonLeftLong = frontAction(true);
+    needsResave = true;
   }
+  if (doc["frontButtonRightLong"].isNull()) {
+    frontButtonRightLong = frontAction(false);
+    needsResave = true;
+  }
+
+  // Old settings assigned one layout and one long-press mode to both side
+  // buttons. Populate only missing new keys so partially upgraded settings
+  // keep the user's individual choices.
+  const uint8_t legacySideLayout =
+      clamp(doc["sideButtonLayout"] | static_cast<uint8_t>(PREV_NEXT), SIDE_BUTTON_LAYOUT_COUNT, PREV_NEXT);
+  const uint8_t legacySideLong = clamp(doc["sideButtonLongPress"] | static_cast<uint8_t>(SIDE_LONG_CHAPTER_SKIP),
+                                       SIDE_LONG_PRESS_COUNT, SIDE_LONG_CHAPTER_SKIP);
+  const uint8_t legacyUpShort = legacySideLayout == SIDE_BUTTONS_DISABLED ? IGNORE
+                                : legacySideLayout == PREV_NEXT           ? PREVIOUS_PAGE
+                                                                          : PAGE_TURN;
+  const uint8_t legacyDownShort = legacySideLayout == SIDE_BUTTONS_DISABLED ? IGNORE
+                                  : legacySideLayout == NEXT_PREV           ? PREVIOUS_PAGE
+                                                                            : PAGE_TURN;
+  const auto legacyLongAction = [&](const bool up) -> uint8_t {
+    switch (legacySideLong) {
+      case SIDE_LONG_CHAPTER_SKIP:
+        if (legacySideLayout == SIDE_BUTTONS_DISABLED) return IGNORE;
+        return (up ? legacyUpShort : legacyDownShort) == PREVIOUS_PAGE ? SIDE_PREVIOUS_CHAPTER : SIDE_NEXT_CHAPTER;
+      case SIDE_LONG_FONT_SIZE:
+        return up ? SIDE_INCREASE_FONT : SIDE_DECREASE_FONT;
+      case SIDE_LONG_ORIENTATION_CHANGE:
+        return up ? SIDE_ROTATE_COUNTERCLOCKWISE : SIDE_ROTATE_CLOCKWISE;
+      default:
+        return IGNORE;
+    }
+  };
+  if (doc["sideButtonUpShort"].isNull()) {
+    sideButtonUpShort = legacyUpShort;
+    needsResave = true;
+  }
+  if (doc["sideButtonDownShort"].isNull()) {
+    sideButtonDownShort = legacyDownShort;
+    needsResave = true;
+  }
+  if (doc["sideButtonUpLong"].isNull()) {
+    sideButtonUpLong = legacyLongAction(true);
+    needsResave = true;
+  }
+  if (doc["sideButtonDownLong"].isNull()) {
+    sideButtonDownLong = legacyLongAction(false);
+    needsResave = true;
+  }
+
+  const auto readLibraryChoice = [&](const char* key, uint8_t& choice, const int optionCount) {
+    const int stored = doc[key] | static_cast<int>(choice);
+    if (stored < 0 || stored >= optionCount) {
+      needsResave = true;
+      return;
+    }
+    choice = static_cast<uint8_t>(stored);
+  };
+  readLibraryChoice("librarySortMethod", librarySortMethod, 7);
+  readLibraryChoice("librarySortDescending", librarySortDescending, 2);
+  readLibraryChoice("libraryListExpanded", libraryListExpanded, 2);
+  // A missing or corrupt legacy choice uses List, even if this object loaded another document earlier.
+  recentBooksView = RECENT_BOOKS_LIST;
+  readLibraryChoice("recentBooksView", recentBooksView, RECENT_BOOKS_VIEW_COUNT);
+  readLibraryChoice("libraryShowSeries", libraryShowSeries, 2);
+  readLibraryChoice("libraryShowGenre", libraryShowGenre, 2);
+  readLibraryChoice("libraryShowEpub", libraryShowEpub, 2);
+  readLibraryChoice("libraryShowXtc", libraryShowXtc, 2);
+  readLibraryChoice("libraryShowTxt", libraryShowTxt, 2);
+  readLibraryChoice("libraryShowMarkdown", libraryShowMarkdown, 2);
+  readLibraryChoice("libraryHideFinishedBooks", libraryHideFinishedBooks, 2);
 
   // Only the generic-file fallback imports CrossPoint's combined touch mode.
   // Explicit CrossInk gesture keys identify a CrossInk document, even at the old path.
@@ -596,7 +792,6 @@ bool CrossPointSettings::fromJson(JsonVariantConst doc, bool importingCrossPoint
     if (doc["touchReaderControls"].is<uint8_t>()) {
       const uint8_t mode = doc["touchReaderControls"].as<uint8_t>();
       if (mode <= 3) {
-        touchReaderControls = mode == 0 ? TOUCH_READER_OFF : TOUCH_READER_ON;
         // CrossPoint: 0=off, 1=tap, 2=swipe, 3=inverted tap.
         pageTurnGesture = mode == 0 ? TAP_AND_SWIPE : mode == 1 ? TAP_ONLY : mode == 2 ? SWIPE_ONLY : INVERTED_TAP;
         previousPageGesture = pageTurnGesture;
@@ -617,7 +812,7 @@ bool CrossPointSettings::fromJson(JsonVariantConst doc, bool importingCrossPoint
     screenInverted = clamp(doc["readerDarkMode"] | static_cast<uint8_t>(0), 2, 0);
     needsResave = true;
   }
-  if (refreshFrequency == REFRESH_NEVER && !Frontlight.present()) {
+  if (refreshFrequency == REFRESH_NEVER && !isRefreshNeverAvailable()) {
     refreshFrequency = REFRESH_15;
     needsResave = true;
   }
@@ -631,6 +826,13 @@ bool CrossPointSettings::fromJson(JsonVariantConst doc, bool importingCrossPoint
   normalizeFrontlightScheduleTime(frontlightScheduleEnd);
 
   if (normalizeTwoFingerSwipeActions(*this)) needsResave = true;
+  for (const auto field : {&CrossPointSettings::leftEdgeUp, &CrossPointSettings::leftEdgeDown,
+                           &CrossPointSettings::rightEdgeUp, &CrossPointSettings::rightEdgeDown}) {
+    if (!isTwoFingerSwipeActionAvailable(this->*field, Frontlight.present(), Frontlight.hasColorTemperature())) {
+      this->*field = TWO_FINGER_SWIPE_NOT_SET;
+      needsResave = true;
+    }
+  }
 
   // The web API shares the base catalog so it can receive raw value 26 even
   // on boards without a Home key. Never retain that reader-only action there.
@@ -689,6 +891,66 @@ bool CrossPointSettings::fromJson(JsonVariantConst doc, bool importingCrossPoint
     hideClock = legacyShowClock == LEGACY_SHOW_CLOCK_NEVER ? HIDE_CLOCK_ALWAYS : HIDE_CLOCK_NEVER;
     needsResave = true;
   }
+  // Saved layouts must survive a temporarily unavailable RTC; rendering filters unavailable items.
+  const JsonArrayConst displaySlots = doc["displayStatusBar"].as<JsonArrayConst>();
+  if (displaySlots.size() == displayStatusBar.slots.size()) {
+    for (unsigned i = 0; i < displayStatusBar.slots.size(); ++i) {
+      const int item = displaySlots[i].as<int>();
+      if (displaySlots[i].is<int>() && validDisplayStatusBarItemValue(item, true)) {
+        displayStatusBar.slots[i] = static_cast<ReaderStatusBarItem>(item);
+      } else {
+        displayStatusBar.slots[i] = ReaderStatusBarItem::Empty;
+        needsResave = true;
+      }
+    }
+  } else {
+    displayStatusBar = DisplayStatusBarConfig{};
+    const bool legacyClock = doc["showClockOutsideReader"].isNull() ? hideClock != HIDE_CLOCK_ALWAYS
+                                                                    : (doc["showClockOutsideReader"].as<int>() != 0);
+    if (legacyClock) displayStatusBar.slots[1] = ReaderStatusBarItem::Clock;
+    needsResave = true;
+  }
+  const JsonVariantConst bars = doc["readerStatusBars"];
+  if (bars["version"] != 1) {
+    topReaderStatusBar = ReaderStatusBarConfig{};
+    bottomReaderStatusBar = migrateBottomStatusBar(
+        {statusBarChapterPageCount != 0, stablePageNumbers != 0, statusBarBookProgressPercentage != 0, statusBarTitle,
+         statusBarTimeLeft, statusBarBattery != 0, statusBarBookPercentageFormat, statusBarProgressBar,
+         statusBarProgressBarThickness});
+    if (hideClock == HIDE_CLOCK_NEVER) {
+      topReaderStatusBar.slots[ReaderStatusBarConfig::CENTER] = ReaderStatusBarItem::Clock;
+    }
+    legacyXtcTopUsesBottom = xtcStatusBarMode == XTC_STATUS_BAR_TOP;
+    needsResave = true;
+  } else {
+    needsResave |= repairReaderStatusBarJson(bars["top"], topReaderStatusBar, true, BOOK_PERCENTAGE_FORMAT_COUNT,
+                                             STATUS_BAR_PROGRESS_BAR_COUNT, STATUS_BAR_PROGRESS_BAR_THICKNESS_COUNT);
+    needsResave |= repairReaderStatusBarJson(bars["bottom"], bottomReaderStatusBar, true, BOOK_PERCENTAGE_FORMAT_COUNT,
+                                             STATUS_BAR_PROGRESS_BAR_COUNT, STATUS_BAR_PROGRESS_BAR_THICKNESS_COUNT);
+    const int xtcMode = bars["xtcMode"].as<int>();
+    if (bars["xtcMode"].is<int>() && xtcMode >= 0 && xtcMode < XTC_STATUS_BAR_MODE_COUNT) {
+      xtcStatusBarMode = xtcMode;
+    } else {
+      needsResave = true;
+    }
+    legacyXtcTopUsesBottom = bars["legacyXtcTopUsesBottom"].as<bool>() ? 1 : 0;
+  }
+  const uint8_t legacyHideBattery =
+      clamp(doc["hideBatteryPercentage"] | static_cast<uint8_t>(HIDE_NEVER), HIDE_BATTERY_PERCENTAGE_COUNT, HIDE_NEVER);
+  const auto migrateReaderBatteryStyle = [&](const char* key, ReaderStatusBarConfig& bar) {
+    if (bars["version"] == 1 && !bars[key]["battery"].isUnbound()) return;
+    bar.batteryStyle = legacyBatteryStyle(legacyHideBattery, false);
+    needsResave = true;
+  };
+  migrateReaderBatteryStyle("top", topReaderStatusBar);
+  migrateReaderBatteryStyle("bottom", bottomReaderStatusBar);
+  if (doc["displayBatteryStyle"].isUnbound()) {
+    displayStatusBar.batteryStyle = legacyBatteryStyle(legacyHideBattery, true);
+    needsResave = true;
+  } else if (!readReaderStatusBarBatteryStyle(doc["displayBatteryStyle"], displayStatusBar.batteryStyle)) {
+    displayStatusBar.batteryStyle = ReaderStatusBarBatteryStyle::IconAndPercent;
+    needsResave = true;
+  }
   if (doc["sleepTimeoutMinutes"].isNull() && !doc["sleepTimeout"].isNull()) {
     const uint8_t legacyValue =
         clamp(doc["sleepTimeout"] | static_cast<uint8_t>(SLEEP_10_MIN), SLEEP_TIMEOUT_COUNT, SLEEP_10_MIN);
@@ -742,7 +1004,8 @@ bool CrossPointSettings::fromJson(JsonVariantConst doc, bool importingCrossPoint
   const bool unavailableHomeTrigger =
       !gpio.hasHomeKey() && persistedQuickActionsTrigger >= static_cast<uint8_t>(QuickActions::Trigger::TapHome) &&
       persistedQuickActionsTrigger <= static_cast<uint8_t>(QuickActions::Trigger::DoubleTapHome);
-  if (persistedQuickActionsTrigger <= static_cast<uint8_t>(QuickActions::Trigger::UpDown) && !unavailableHomeTrigger) {
+  if (persistedQuickActionsTrigger <= static_cast<uint8_t>(QuickActions::Trigger::FrontRightLong) &&
+      !unavailableHomeTrigger) {
     quickActionsTrigger = persistedQuickActionsTrigger;
   } else {
     quickActionsTrigger = static_cast<uint8_t>(QuickActions::Trigger::None);
@@ -763,14 +1026,36 @@ bool CrossPointSettings::fromJson(JsonVariantConst doc, bool importingCrossPoint
     needsResave = true;
   }
   if (doc["language"].is<const char*>()) {
-    language = static_cast<uint8_t>(I18n::languageFromCode(doc["language"].as<const char*>()));
+    const char* code = doc["language"].as<const char*>();
+    if (language_cache::validCode(code)) {
+      std::strcpy(languageCode, code);
+      for (char* p = languageCode; *p; ++p)
+        if (*p >= 'a' && *p <= 'z') *p -= 'a' - 'A';
+    }
+  } else if (doc["language"].is<uint8_t>()) {
+    const auto legacy = doc["language"].as<uint8_t>();
+    if (legacy < getLanguageCount()) std::strcpy(languageCode, LANGUAGE_CODES[legacy]);
+  }
+  languageCacheGeneration = doc["languageCacheGeneration"] | uint64_t{0};
+  const char* filenameFont = doc["filenameFallbackFont"] | "";
+  if (std::strlen(filenameFont) < sizeof(filenameFallbackFont) && !std::strchr(filenameFont, '/') &&
+      !std::strchr(filenameFont, '\\') && std::strcmp(filenameFont, ".") != 0 && std::strcmp(filenameFont, "..") != 0) {
+    std::strcpy(filenameFallbackFont, filenameFont);
   }
   if (doc["keyboardLayouts"].is<uint16_t>()) {
     keyboardLayouts = doc["keyboardLayouts"].as<uint16_t>();
   }
   clockDateHasBeenSynced = clamp(doc["clockDateHasBeenSynced"] | static_cast<uint8_t>(0), 2, 0);
 
+  if (doc["pluginsEnabled"].isNull()) {
+    pluginsEnabled = PluginLocations::anyPluginInstalledOnDisk() ? 1 : 0;
+    needsResave = true;
+  } else {
+    pluginsEnabled = clamp(doc["pluginsEnabled"] | uint8_t{0}, 2, 0);
+  }
+  pluginHubPromptHidden = clamp(doc["pluginHubPromptHidden"] | uint8_t{0}, 2, 0);
   if (needsResave) requestResave();
+  WifiTransmitPower::setLimit(wifiTransmitPower);
   LOG_DBG("CPS", "Settings loaded from file");
   return true;
 }
@@ -779,15 +1064,15 @@ bool CrossPointSettings::saveToFile() const {
   std::lock_guard<std::mutex> lock(storeMutex);
   JsonDocument doc;
   toJson(doc);
-  return PersistableStoreBase::writeDocToFile(SETTINGS_FILE_JSON, doc);
+  WifiTransmitPower::setLimit(doc["wifiTransmitPower"] | uint8_t{0});
+  return PersistableStoreBase::writeDocToFileAtomic(SETTINGS_FILE_JSON, doc);
 }
 
 bool CrossPointSettings::loadFromFile() {
+  if (!PersistableStoreBase::recoverAtomicFile(SETTINGS_FILE_JSON)) return false;
   enum class JsonLoadStatus : uint8_t { MissingOrEmpty, Loaded, Failed };
 
   auto loadJsonSettings = [this](const char* path, bool migrateToCurrentPath) -> JsonLoadStatus {
-    if (!Storage.exists(path)) return JsonLoadStatus::MissingOrEmpty;
-
     JsonDocument doc;
     if (PersistableStoreBase::readDocFromFile(path, doc)) {
       bool result = false;
@@ -820,8 +1105,14 @@ bool CrossPointSettings::loadFromFile() {
 
   // Prefer CrossSmudge's namespaced settings file. Use the old generic file only
   // as a migration fallback so other firmware can keep its own settings.json.
+  const bool hasCrossInkSettings = Storage.exists(SETTINGS_FILE_JSON) || Storage.exists(SETTINGS_FILE_JSON_BAK);
   JsonLoadStatus jsonStatus = loadJsonSettings(SETTINGS_FILE_JSON, false);
-  if (jsonStatus != JsonLoadStatus::MissingOrEmpty) return jsonStatus == JsonLoadStatus::Loaded;
+  // A CrossInk-specific settings file takes precedence even when it is
+  // damaged. Falling through would import another firmware's settings.json
+  // and replace the user's CrossInk preferences.
+  if (hasCrossInkSettings || jsonStatus != JsonLoadStatus::MissingOrEmpty) {
+    return jsonStatus == JsonLoadStatus::Loaded;
+  }
 
   jsonStatus = loadJsonSettings(LEGACY_SETTINGS_FILE_JSON, true);
   if (jsonStatus != JsonLoadStatus::MissingOrEmpty) return jsonStatus == JsonLoadStatus::Loaded;
@@ -829,6 +1120,14 @@ bool CrossPointSettings::loadFromFile() {
   // Fall back to binary migration
   if (Storage.exists(SETTINGS_FILE_BIN)) {
     if (loadFromBinaryFile()) {
+      applyLegacyStatusBarSettings(*this);
+      bottomReaderStatusBar = migrateBottomStatusBar(
+          {statusBarChapterPageCount != 0, stablePageNumbers != 0, statusBarBookProgressPercentage != 0, statusBarTitle,
+           statusBarTimeLeft, statusBarBattery != 0, statusBarBookPercentageFormat, statusBarProgressBar,
+           statusBarProgressBarThickness});
+      topReaderStatusBar.batteryStyle = legacyBatteryStyle(hideBatteryPercentage, false);
+      bottomReaderStatusBar.batteryStyle = legacyBatteryStyle(hideBatteryPercentage, false);
+      displayStatusBar.batteryStyle = legacyBatteryStyle(hideBatteryPercentage, true);
       migrateLanguageBinaryFile();
       if (saveToFile()) {
         Storage.rename(SETTINGS_FILE_BIN, SETTINGS_FILE_BAK);
@@ -858,10 +1157,12 @@ bool CrossPointSettings::migrateLanguageBinaryFile() {
       uint8_t oldIndex;
       serialization::readPod(f, oldIndex);
       if (oldIndex < V1_LANGUAGE_COUNT) {
-        language = static_cast<uint8_t>(V1_LANGUAGES[oldIndex]);
+        std::strcpy(languageCode, LANGUAGE_CODES[static_cast<uint8_t>(V1_LANGUAGES[oldIndex])]);
+        languageCacheGeneration = 0;
       }
     }
   }
+  f.close();
   Storage.rename(LANG_FILE_BIN, LANG_FILE_BAK);
   saveToFile();
   LOG_DBG("CPS", "Migrated language.bin into crosssmudge-settings.json");
@@ -975,26 +1276,81 @@ bool CrossPointSettings::loadFromBinaryFile() {
     applyLegacyFrontButtonLayout(*this);
   }
 
+  switch (sideButtonLayout) {
+    case NEXT_PREV:
+      sideButtonUpShort = PAGE_TURN;
+      sideButtonDownShort = PREVIOUS_PAGE;
+      sideButtonUpLong = SIDE_NEXT_CHAPTER;
+      sideButtonDownLong = SIDE_PREVIOUS_CHAPTER;
+      break;
+    case SIDE_BUTTONS_DISABLED:
+      sideButtonUpShort = IGNORE;
+      sideButtonDownShort = IGNORE;
+      sideButtonUpLong = IGNORE;
+      sideButtonDownLong = IGNORE;
+      break;
+    case NEXT_NEXT:
+      sideButtonUpShort = PAGE_TURN;
+      sideButtonDownShort = PAGE_TURN;
+      sideButtonUpLong = SIDE_NEXT_CHAPTER;
+      sideButtonDownLong = SIDE_NEXT_CHAPTER;
+      break;
+    default:
+      break;
+  }
+
+  switch (longPressButtonBehavior) {
+    case CHAPTER_SKIP:
+      frontButtonLeftLong = SIDE_PREVIOUS_CHAPTER;
+      frontButtonRightLong = SIDE_NEXT_CHAPTER;
+      break;
+    case FONT_SIZE_CHANGE:
+      frontButtonLeftLong = SIDE_DECREASE_FONT;
+      frontButtonRightLong = SIDE_INCREASE_FONT;
+      break;
+    case ORIENTATION_CHANGE:
+      frontButtonLeftLong = SIDE_ROTATE_CLOCKWISE;
+      frontButtonRightLong = SIDE_ROTATE_COUNTERCLOCKWISE;
+      break;
+    case ORIENTATION_FLIP:
+      frontButtonLeftLong = frontButtonRightLong = SIDE_ROTATE_FLIP;
+      break;
+    default:
+      frontButtonLeftLong = frontButtonRightLong = IGNORE;
+      break;
+  }
+
   lineHeightPercent = legacyLineSpacingToPercent(lineSpacing, fontFamily, sdFontFamilyName[0] != '\0');
 
   return true;
 }
 
-CrossPointSettings::StatusBarSpec CrossPointSettings::statusBarSpec() const {
-  StatusBarSpec spec;
-  spec.showChapterPageCount = statusBarChapterPageCount != 0;
-  spec.showBookProgressPercent = statusBarBookProgressPercentage != 0;
-  spec.showStablePageNumbers = stablePageNumbers != 0;
-  spec.titleMode = statusBarTitle;
-  spec.timeLeftMode = statusBarTimeLeft;
-  spec.showBattery = statusBarBattery != 0;
-  spec.showBatteryPercent = hideBatteryPercentage == HIDE_NEVER;
-  spec.showClock = hideClock == HIDE_CLOCK_NEVER;
-  spec.progressBarMode = statusBarProgressBar;
-  spec.progressBarHeightPx =
-      statusBarProgressBar != HIDE_PROGRESS ? static_cast<uint8_t>((statusBarProgressBarThickness + 1) * 2) : 0;
-  spec.xtcMode = xtcStatusBarMode;
-  return spec;
+ReaderStatusBarConfig CrossPointSettings::readerStatusBar(const ReaderStatusBarPosition position) const {
+  std::lock_guard<std::mutex> lock(_mutex);
+  return position == ReaderStatusBarPosition::Top ? topReaderStatusBar : bottomReaderStatusBar;
+}
+
+bool CrossPointSettings::parseReaderStatusBars(JsonVariantConst json, ReaderStatusBarsPayload& config) {
+  return readReaderStatusBarsPayload(json, config, halClock.isAvailable(), BOOK_PERCENTAGE_FORMAT_COUNT,
+                                     STATUS_BAR_PROGRESS_BAR_COUNT, STATUS_BAR_PROGRESS_BAR_THICKNESS_COUNT,
+                                     XTC_STATUS_BAR_MODE_COUNT);
+}
+
+void CrossPointSettings::setReaderStatusBar(const ReaderStatusBarPosition position,
+                                            const ReaderStatusBarConfig& config) {
+  std::lock_guard<std::mutex> lock(_mutex);
+  if (position == ReaderStatusBarPosition::Top) {
+    if (topReaderStatusBar.slots != config.slots || topReaderStatusBar.percentageFormat != config.percentageFormat ||
+        topReaderStatusBar.progressBar != config.progressBar ||
+        topReaderStatusBar.progressBarThickness != config.progressBarThickness ||
+        topReaderStatusBar.batteryStyle != config.batteryStyle || topReaderStatusBar.centered != config.centered ||
+        topReaderStatusBar.separator != config.separator) {
+      legacyXtcTopUsesBottom = 0;
+    }
+    topReaderStatusBar = config;
+  } else {
+    bottomReaderStatusBar = config;
+  }
 }
 
 ReaderRenderSpec CrossPointSettings::readerRenderSpec(const uint16_t viewportWidth, const uint16_t viewportHeight,
@@ -1012,8 +1368,15 @@ ReaderRenderSpec CrossPointSettings::readerRenderSpec(const uint16_t viewportWid
   spec.imageRendering = imageRendering;
   spec.focusReadingEnabled = focusReadingEnabled != 0;
   spec.guideReadingEnabled = guideReadingEnabled != 0;
+  spec.ruled = ruledLines != 0;
   spec.wordSpacing = wordSpacing;
+  spec.characterSpacing = characterSpacingLevel(characterSpacing);
   spec.renderMode = renderMode;
+#if CROSSINK_SCALABLE_FONTS
+  if (spec.embeddedStyle && renderMode != EpubRenderMode::Light &&
+      publisherFonts <= static_cast<uint8_t>(PublisherFonts::All))
+    spec.publisherFonts = static_cast<PublisherFonts>(publisherFonts);
+#endif
   return spec;
 }
 
@@ -1063,9 +1426,21 @@ bool CrossPointSettings::verifySleepScreenMigrationContract() {
          sleepScreenModeToStorage(MINIMAL_STATS_SLEEP) == minimalStatsStorageValue &&
          sleepScreenStorageToMode(dashboardSleepStorageValue) == DASHBOARD_SLEEP &&
          sleepScreenModeToStorage(DASHBOARD_SLEEP) == dashboardSleepStorageValue &&
+         sleepScreenStorageToMode(12) == COVER_OVERLAY && sleepScreenModeToStorage(COVER_OVERLAY) == 12 &&
          sleepScreenStorageToMode(UINT8_MAX) == DARK;
 }
 #endif
+
+bool CrossPointSettings::isRefreshNeverAvailable() {
+  // Never is opt-in per device. A frontlight does not establish that a panel
+  // can run without periodic cleanup; validate new devices before adding them.
+  switch (BoardConfig::ACTIVE.board) {
+    case BoardConfig::Board::XteinkX4Pro:
+      return Frontlight.present();
+    default:
+      return false;
+  }
+}
 
 int CrossPointSettings::getRefreshFrequency() const {
   switch (refreshFrequency) {
@@ -1081,9 +1456,9 @@ int CrossPointSettings::getRefreshFrequency() const {
     case REFRESH_30:
       return 30;
     case REFRESH_NEVER:
-      // Never is available only on frontlit boards. Persisted settings can be
-      // shared between devices, so retain a safe cadence everywhere else.
-      return Frontlight.present() ? std::numeric_limits<int>::max() : 15;
+      // Persisted settings can be shared between devices. Keep a safe cadence
+      // on boards where Never is unavailable, including Picco.
+      return isRefreshNeverAvailable() ? std::numeric_limits<int>::max() : 15;
   }
 }
 
@@ -1152,12 +1527,8 @@ CrossPointSettings::FONT_SIZE CrossPointSettings::getEffectiveReaderFontSize() c
 uint8_t CrossPointSettings::getSdFontTargetPointSize() const { return readerFontPointSize; }
 
 bool CrossPointSettings::changeReaderFontSize(const bool larger, const FontSizeStepMode mode) {
-  uint8_t sizes[FONT_SIZE_COUNT] = {};
-  size_t count = 0;
-  for (const FONT_SIZE size : READER_FONT_SIZE_CYCLE_ORDER) {
-    if (isReaderFontSizeAvailable(size)) sizes[count++] = getReaderFontPointSize(size);
-  }
-  return changeReaderFontSizeStep(sizes, count, readerFontPointSize, larger, mode);
+  return changeReaderFontSizeStep(BUILTIN_READER_FONT_SIZES, std::size(BUILTIN_READER_FONT_SIZES), readerFontPointSize,
+                                  larger, mode);
 }
 
 int CrossPointSettings::getReaderFontId() const {
@@ -1172,6 +1543,9 @@ int CrossPointSettings::getReaderFontId() const {
 }
 
 int CrossPointSettings::getBuiltInReaderFontId() const {
+#if CROSSINK_SCALABLE_FONTS
+  return scalableBuiltinReaderFontId(fontFamily == BITTER ? 1 : 0, closestBuiltinReaderPointSize(readerFontPointSize));
+#else
   const FONT_SIZE effectiveSize = getEffectiveReaderFontSize();
 
   switch (fontFamily) {
@@ -1204,4 +1578,15 @@ int CrossPointSettings::getBuiltInReaderFontId() const {
       return getFallbackReaderFontIdForFamily(BITTER);
   }
   return getFallbackReaderFontIdForFamily(static_cast<FONT_FAMILY>(fontFamily));
+#endif
+}
+
+void CrossPointSettings::formatCharacterSpacing(const int value, char* buffer, const size_t length) {
+  const int level = characterSpacingLevel(static_cast<uint8_t>(std::clamp(value, 0, 10)));
+  snprintf(buffer, length, level > 0 ? "+%d" : "%d", level);
+}
+
+void CrossPointSettings::formatWordSpacingSlider(const int value, char* buffer, const size_t length) {
+  const int level = WordSpacing::level(WordSpacing::fromSlider(value));
+  snprintf(buffer, length, "%d", level);
 }

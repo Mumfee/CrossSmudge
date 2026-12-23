@@ -4,7 +4,6 @@
 
 #include "Utf8ComposeTable.h"
 
-namespace {
 // Look up canonical composition, including algorithmic Hangul LV / LVT pairs.
 uint32_t utf8ComposePair(const uint32_t base, const uint32_t mark) {
   if (base >= 0x1100 && base <= 0x1112 && mark >= 0x1161 && mark <= 0x1175) {
@@ -30,6 +29,7 @@ uint32_t utf8ComposePair(const uint32_t base, const uint32_t mark) {
   return 0;
 }
 
+namespace {
 bool isLookupBoundary(const uint32_t cp) {
   if (cp <= 0x7F) {
     return !((cp >= '0' && cp <= '9') || (cp >= 'A' && cp <= 'Z') || (cp >= 'a' && cp <= 'z'));
@@ -69,6 +69,14 @@ bool isLookupCoreCharacter(const uint32_t cp) {
   return cp != 0 && cp != REPLACEMENT_GLYPH && !utf8IsCombiningMark(cp) && !isLookupBoundary(cp);
 }
 }  // namespace
+
+uint32_t utf8DecomposedBase(const uint32_t cp) {
+  if (cp < 0x00C0) return 0;  // no precomposed Latin letter below this
+  for (int i = 0; i < kUtf8ComposeTableSize; i++) {
+    if (kUtf8ComposeTable[i].composed == cp) return kUtf8ComposeTable[i].base;
+  }
+  return 0;
+}
 
 std::string utf8ComposeNfc(const std::string& in) {
   // Fast path: NFC composition can only change text that contains a combining
@@ -273,7 +281,7 @@ int utf8SafeTruncateBuffer(const char* buf, int len) {
   int expectedLen = utf8CodepointLen(static_cast<unsigned char>(buf[leadPos]));
   int actualLen = len - leadPos;
 
-  if (actualLen < expectedLen && leadPos > 0) {
+  if (actualLen < expectedLen) {
     // Incomplete UTF-8 sequence at the end — exclude it
     return leadPos;
   }

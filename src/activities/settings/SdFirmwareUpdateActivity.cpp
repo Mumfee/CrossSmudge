@@ -5,6 +5,7 @@
 #include <HalStorage.h>
 #include <I18n.h>
 #include <Logging.h>
+#include <Memory.h>
 #include <esp_ota_ops.h>
 
 #include "MappedInputManager.h"
@@ -24,10 +25,21 @@ void SdFirmwareUpdateActivity::onEnter() {
 }
 
 void SdFirmwareUpdateActivity::launchPicker() {
-  // Reuse the standard file browser, restricted to .bin files only.
-  startActivityForResult(
-      std::make_unique<FileBrowserActivity>(renderer, mappedInput, "/", FileBrowserActivity::Mode::PickFirmware),
-      [this](const ActivityResult& result) { onPickerResult(result); });
+  const auto mode =
+      recoveryMode ? FileBrowserActivity::Mode::PickRecoveryFirmware : FileBrowserActivity::Mode::PickFirmware;
+  auto picker = makeUniqueNoThrow<FileBrowserActivity>(renderer, mappedInput, "/", mode);
+  if (!picker) {
+    failActivityAllocation();
+    return;
+  }
+  startActivityForResult(std::move(picker), [this](const ActivityResult& result) { onPickerResult(result); });
+}
+
+void SdFirmwareUpdateActivity::failActivityAllocation() {
+  RenderLock lock(*this);
+  setError(firmware_flash::Result::OOM);
+  state = State::FAILED;
+  requestUpdate();
 }
 
 void SdFirmwareUpdateActivity::onPickerResult(const ActivityResult& result) {
@@ -44,7 +56,10 @@ void SdFirmwareUpdateActivity::onPickerResult(const ActivityResult& result) {
   const auto* path = std::get_if<FilePathResult>(&result.data);
   if (!path) {
     LOG_ERR("FW", "Picker returned no path");
-    finish();
+    if (recoveryMode)
+      launchPicker();
+    else
+      finish();
     return;
   }
   firmwarePath = path->path;
@@ -69,7 +84,7 @@ void SdFirmwareUpdateActivity::onPickerResult(const ActivityResult& result) {
 bool SdFirmwareUpdateActivity::validateFirmware() {
   HalFile file;
   if (!Storage.openFileForRead("FW", firmwarePath.c_str(), file) || !file) {
-    errorMessage = tr(STR_FIRMWARE_FILE_OPEN_FAILED);
+    setError(firmware_flash::Result::OPEN_FAIL);
     return false;
   }
   firmwareSize = file.fileSize();
@@ -82,14 +97,14 @@ bool SdFirmwareUpdateActivity::validateFirmware() {
   const esp_partition_t* dest = esp_ota_get_next_update_partition(nullptr);
   if (!dest) {
     LOG_ERR("FW", "no next-update partition available");
-    errorMessage = tr(STR_INVALID_FIRMWARE);
+    setError(firmware_flash::Result::NO_PARTITION);
     return false;
   }
   const size_t partitionLimit = dest->size;
   if (firmwareSize > partitionLimit) {
     LOG_ERR("FW", "firmware (%u bytes) exceeds partition (%u bytes)", static_cast<unsigned>(firmwareSize),
             static_cast<unsigned>(partitionLimit));
-    errorMessage = tr(STR_FIRMWARE_TOO_LARGE);
+    setError(firmware_flash::Result::TOO_LARGE);
     return false;
   }
 
@@ -100,18 +115,44 @@ bool SdFirmwareUpdateActivity::validateFirmware() {
   const auto vr = firmware_flash::validateImageFile(firmwarePath.c_str(), partitionLimit);
   if (vr != firmware_flash::Result::OK) {
     LOG_ERR("FW", "image validation failed: %s", firmware_flash::resultName(vr));
-    if (vr == firmware_flash::Result::TOO_LARGE) {
-      errorMessage = tr(STR_FIRMWARE_TOO_LARGE);
-    } else if (vr == firmware_flash::Result::TOO_SMALL) {
-      errorMessage = tr(STR_FIRMWARE_TOO_SMALL);
-    } else if (vr == firmware_flash::Result::BAD_CHIP || vr == firmware_flash::Result::WRONG_BOARD) {
-      errorMessage = tr(STR_FIRMWARE_WRONG_DEVICE);
-    } else {
-      errorMessage = tr(STR_INVALID_FIRMWARE);
-    }
+    setError(vr);
     return false;
   }
   return true;
+}
+
+void SdFirmwareUpdateActivity::setError(firmware_flash::Result result) {
+  errorResult = result;
+  switch (result) {
+    case firmware_flash::Result::OPEN_FAIL:
+      errorMessage = tr(STR_FIRMWARE_FILE_OPEN_FAILED);
+      break;
+    case firmware_flash::Result::TOO_LARGE:
+      errorMessage = tr(STR_FIRMWARE_TOO_LARGE);
+      break;
+    case firmware_flash::Result::TOO_SMALL:
+      errorMessage = tr(STR_FIRMWARE_TOO_SMALL);
+      break;
+    case firmware_flash::Result::BAD_CHIP:
+    case firmware_flash::Result::WRONG_BOARD:
+      errorMessage = tr(STR_FIRMWARE_WRONG_DEVICE);
+      break;
+    case firmware_flash::Result::BAD_CHECKSUM:
+    case firmware_flash::Result::BAD_SHA:
+      errorMessage = tr(STR_UPDATE_HASH_MISMATCH);
+      break;
+    case firmware_flash::Result::OOM:
+      errorMessage = tr(STR_MEMORY_ERROR);
+      break;
+    case firmware_flash::Result::ERASE_FAIL:
+    case firmware_flash::Result::WRITE_FAIL:
+    case firmware_flash::Result::OTADATA_FAIL:
+      errorMessage = tr(STR_FIRMWARE_WRITE_FAILED);
+      break;
+    default:
+      errorMessage = tr(STR_INVALID_FIRMWARE);
+      break;
+  }
 }
 
 void SdFirmwareUpdateActivity::promptConfirmation() {
@@ -126,7 +167,12 @@ void SdFirmwareUpdateActivity::promptConfirmation() {
   const auto pos = body.find_last_of('/');
   if (pos != std::string::npos) body = body.substr(pos + 1);
 
-  startActivityForResult(std::make_unique<ConfirmationActivity>(renderer, mappedInput, heading, body),
+  auto confirmation = makeUniqueNoThrow<ConfirmationActivity>(renderer, mappedInput, heading, body);
+  if (!confirmation) {
+    failActivityAllocation();
+    return;
+  }
+  startActivityForResult(std::move(confirmation),
                          [this](const ActivityResult& result) { onConfirmationResult(result); });
 }
 
@@ -144,7 +190,7 @@ void SdFirmwareUpdateActivity::onConfirmationResult(const ActivityResult& result
   {
     RenderLock lock(*this);
     state = State::UPDATING;
-    writtenBytes = 0;
+    progressPercent.store(0);
     lastRenderedPercent = 101;
   }
   requestUpdateAndWait();
@@ -156,24 +202,22 @@ void SdFirmwareUpdateActivity::performUpdate() {
 
   auto progressCb = +[](size_t written, size_t total, void* ctx) {
     auto* self = static_cast<SdFirmwareUpdateActivity*>(ctx);
-    self->writtenBytes = written;
-    self->firmwareSize = total;
+    // Publish one scalar rather than sharing a torn (written, total) pair
+    // with the render task or blocking flash I/O on a slow panel refresh.
+    const auto pct = total ? static_cast<unsigned int>((written * 100ULL) / total) : 0;
+    if (self->progressPercent.exchange(pct) == pct) return;
     // immediate=true: wake the render task directly. We're in a tight sync
     // loop so the main loop won't drain the requestedUpdate flag for us.
     self->requestUpdate(true);
   };
 
   // Re-validate at flash time (TOCTOU): SD is removable, so don't trust the
-  // pre-confirmation pass. The alreadyValidated parameter on the API stays
-  // for callers (e.g. an OTA staging path) where the same byte stream was
-  // just hashed and there's no removable-media gap.
+  // pre-confirmation pass to describe the bytes currently on the card.
   const auto result = firmware_flash::flashFromSdPath(firmwarePath.c_str(), progressCb, this);
   if (result != firmware_flash::Result::OK) {
     LOG_ERR("FW", "flash failed: %s", firmware_flash::resultName(result));
-    errorMessage = result == firmware_flash::Result::BAD_CHIP || result == firmware_flash::Result::WRONG_BOARD
-                       ? tr(STR_FIRMWARE_WRONG_DEVICE)
-                       : tr(STR_FIRMWARE_WRITE_FAILED);
     RenderLock lock(*this);
+    setError(result);
     state = State::FAILED;
     requestUpdate();
     return;
@@ -198,7 +242,10 @@ void SdFirmwareUpdateActivity::loop() {
         mappedInput.wasPressed(MappedInputManager::Button::Confirm) || mappedInput.wasScreenTapped(x, y)) {
       if (recoveryMode) {
         // Go back to picker so user can try a different .bin
-        state = State::PICKING;
+        {
+          RenderLock lock(*this);
+          state = State::PICKING;
+        }
         launchPicker();
         return;
       }
@@ -215,7 +262,7 @@ void SdFirmwareUpdateActivity::render(RenderLock&&) {
   renderer.clearScreen();
 
   const char* headerText = recoveryMode ? tr(STR_RECOVERY_MODE) : tr(STR_SD_FIRMWARE_UPDATE);
-  const Rect header{0, metrics.topPadding, pageWidth, TouchHeaderBackButton::height(metrics, mappedInput)};
+  const Rect header = TouchHeaderBackButton::headerRect(renderer, mappedInput);
   if (state == State::FAILED && mappedInput.hasTouchHardware()) {
     TouchHeaderBackButton::draw(renderer, header, headerText, false);
   } else {
@@ -230,7 +277,7 @@ void SdFirmwareUpdateActivity::render(RenderLock&&) {
     renderer.drawCenteredText(UI_10_FONT_ID, top, tr(STR_VALIDATING_FIRMWARE));
   } else if (state == State::UPDATING) {
     // Throttle redraws to once per percent.
-    const unsigned int pct = firmwareSize > 0 ? static_cast<unsigned int>((writtenBytes * 100) / firmwareSize) : 0;
+    const unsigned int pct = progressPercent.load();
     if (pct == lastRenderedPercent) {
       return;
     }
@@ -254,9 +301,15 @@ void SdFirmwareUpdateActivity::render(RenderLock&&) {
                                      tr(STR_RESTARTING_HINT), 3);
   } else if (state == State::FAILED) {
     renderer.drawCenteredText(UI_10_FONT_ID, top, tr(STR_UPDATE_FAILED), true, EpdFontFamily::BOLD);
+    int y = top + lineHeight + metrics.verticalSpacing;
     if (!errorMessage.empty()) {
-      UITheme::drawCenteredWrappedText(renderer, textArea, UI_10_FONT_ID, top + lineHeight + metrics.verticalSpacing,
-                                       errorMessage.c_str(), 3);
+      y += UITheme::drawCenteredWrappedText(renderer, textArea, UI_10_FONT_ID, y, errorMessage.c_str(), 3);
+    }
+    if (errorResult != firmware_flash::Result::OK) {
+      // Stable diagnostic identifiers are deliberately not translated, so a
+      // photo carries the same exact failure reason as the serial log.
+      UITheme::drawCenteredWrappedText(renderer, textArea, UI_10_FONT_ID, y + metrics.verticalSpacing,
+                                       firmware_flash::resultName(errorResult), 2);
     }
     const auto labels = mappedInput.mapLabels(mappedInput.withBackArrow(tr(STR_BACK)), "", "", "");
     GUI.drawButtonHints(renderer, labels.btn1, labels.btn2, labels.btn3, labels.btn4);

@@ -52,7 +52,7 @@ inline uint16_t configureUiList(freeink::ui::ListProps& props, const freeink::ui
                                 const freeink::ui::Rect rect, const UiListRowType rowType = UiListRowType::SingleLine) {
   // Button-only menus used compact, single-line rows before their FreeInkUI
   // migration. Keep that layout unless the caller explicitly needs a subtitle.
-#if CROSSSMUDGE_APP_CAP_TOUCH
+#if CROSSINK_APP_CAP_TOUCH
   if (!gpio.hasTouch() && rowType == UiListRowType::SingleLine) props.labelText.maxLines = 1;
 #else
   if (rowType == UiListRowType::SingleLine) props.labelText.maxLines = 1;

@@ -20,6 +20,8 @@ inline constexpr oflag_t O_RDWR = 1;
 struct HostFileData {
   std::vector<uint8_t> bytes;
   size_t readCalls = 0, readBytes = 0;
+  uint32_t modified = 1;
+  bool openFail = false;
   size_t readFailAt = std::numeric_limits<size_t>::max();
   size_t failAt = std::numeric_limits<size_t>::max();
 };
@@ -78,6 +80,7 @@ class HalFile : public Print {
     cursor_ = 0;
     return true;
   }
+  uint32_t modificationTime() const { return data_ ? data_->modified : 0; }
   bool isOpen() const { return static_cast<bool>(data_); }
   explicit operator bool() const { return isOpen(); }
 
@@ -109,7 +112,7 @@ class HalStorage {
 
   HalFile open(const char* path, oflag_t) {
     const auto found = files_.find(path);
-    return found == files_.end() ? HalFile{} : HalFile(found->second);
+    return found == files_.end() || found->second->openFail ? HalFile{} : HalFile(found->second);
   }
   bool openFileForRead(const char*, const std::string& path, HalFile& file) {
     file = open(path.c_str(), O_RDONLY);
