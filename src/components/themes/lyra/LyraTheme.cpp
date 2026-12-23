@@ -84,7 +84,7 @@ const freeink::Icon* LyraTheme::iconForName(UIIcon icon, uint32_t size) {
       case UIIcon::Plugins:
         return &icon_puzzle_24;
       case UIIcon::Applications:
-        return reinterpret_cast<const freeink::Icon*>(App24Icon);
+        return &icon_applications_24;
       default:
         return nullptr;
     }
@@ -111,7 +111,7 @@ const freeink::Icon* LyraTheme::iconForName(UIIcon icon, uint32_t size) {
       case UIIcon::Plugins:
         return &icon_puzzle_32;
       case UIIcon::Applications:
-        return reinterpret_cast<const freeink::Icon*>(AppIcon);
+        return &icon_applications_32;
       case UIIcon::Wifi:
         return &icon_wifi_32;
       case UIIcon::Hotspot:
@@ -698,9 +698,6 @@ void LyraTheme::drawButtonMenu(GfxRenderer& renderer, Rect rect, int buttonCount
       const UIIcon icon = rowIcon(i);
       const int iconY = textY + 3 + mainMenuIconYOffset(icon);
       if (icon == UIIcon::None) {
-        textX += mainMenuIconSize + hPaddingInSelection + 2;
-      } else if (icon == UIIcon::Applications) {
-        renderer.drawIcon(AppIcon, textX, iconY, mainMenuIconSize, mainMenuIconSize);
         textX += mainMenuIconSize + hPaddingInSelection + 2;
       } else {
         const freeink::Icon* iconBitmap = iconForName(icon, mainMenuIconSize);
