@@ -53,6 +53,7 @@ class LyraCarouselTheme : public LyraTheme {
   // Live footer, shared by direct drawing and cached-artwork restoration.
   void drawReadingProgress(const GfxRenderer& renderer, Rect rect, const std::vector<RecentBook>& recentBooks,
                            const BookReadingStats* stats, float progressPercent) const;
+  int buttonMenuIconRowsPerPage(int) const override { return 0; }  // one horizontal row, not a list
   void drawButtonMenu(GfxRenderer& renderer, Rect rect, int buttonCount, int selectedIndex,
                       const std::function<const char*(int index)>& buttonLabel,
                       const std::function<UIIcon(int index)>& rowIcon) const override;

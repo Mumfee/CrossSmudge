@@ -316,6 +316,9 @@ class BaseTheme {
                                    const BookReadingStats* stats = nullptr, float progressPercent = -1.0f,
                                    const GlobalReadingStats* globalStats = nullptr,
                                    const char* currentChapterTitle = nullptr) const;
+  // Rows on one page of drawButtonMenu() for a menu of this height, for code that
+  // draws its own icons over the rows. 0 when the theme's menu has no icon column.
+  virtual int buttonMenuIconRowsPerPage(int menuHeight) const { return 0; }
   virtual void drawButtonMenu(GfxRenderer& renderer, Rect rect, int buttonCount, int selectedIndex,
                               const std::function<const char*(int index)>& buttonLabel,
                               const std::function<UIIcon(int index)>& rowIcon) const;
