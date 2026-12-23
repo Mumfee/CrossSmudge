@@ -470,7 +470,8 @@ class ReleaseWorkflowTest(unittest.TestCase):
                 jobs = self.jobs(filename)
                 draft, gate = jobs[draft_job], jobs['prepare-language-assets']
                 self.assertIn('softprops/action-gh-release@', draft)
-                self.assertIn('draft: true', draft)
+                # CrossSmudge publishes stable releases directly.
+                self.assertIn('draft: false' if filename == 'release.yml' else 'draft: true', draft)
                 self.assertIn('prepare-language-assets', self.needs(draft))
                 self.assertIn(build_job, self.needs(gate))
                 self.assertIn('scripts/prepare_release_downloads.py --tag', gate)
@@ -480,12 +481,13 @@ class ReleaseWorkflowTest(unittest.TestCase):
                 self.assertIn('GH_TOKEN: ${{ secrets.RELEASE_PAT }}', gate)
                 self.assertNotIn('continue-on-error:', draft + gate)
                 self.assertNotIn('always()', draft + gate)
-                # GitHub's default needs semantics must block the draft for
-                # failure, cancellation and a skipped preparation workflow.
-                for outcome in ('failure', 'cancelled', 'skipped'):
-                    results = {job: 'success' for job in self.needs(draft)}
-                    results['prepare-language-assets'] = outcome
-                    self.assertFalse(all(results[job] == 'success' for job in self.needs(draft)))
+                # Preparation is skipped only when no download host is configured.
+                # Its failure or cancellation must still block the draft.
+                self.assertIn("if: vars.LANGUAGE_ASSETS_AWS_ROLE_ARN != ''", gate)
+                self.assertIn('!cancelled()', draft)
+                self.assertIn(f"needs.{build_job}.result == 'success'", draft)
+                self.assertIn('contains(fromJSON(\'["success", "skipped"]\'), '
+                              'needs.prepare-language-assets.result)', draft)
 
     def test_rc_override_pins_firmware_downloads_and_release_to_one_source(self):
         jobs = self.jobs('release_candidate.yml')

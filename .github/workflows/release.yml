@@ -127,6 +127,9 @@ jobs:
           if-no-files-found: error
 
   prepare-language-assets:
+    # Needs a repository that hosts the language downloads. Without one, the release
+    # still ships its language ZIP.
+    if: vars.LANGUAGE_ASSETS_AWS_ROLE_ARN != ''
     needs:
       - prepare-release
       - build-release
@@ -149,6 +152,9 @@ jobs:
         run: python3 scripts/prepare_release_downloads.py --tag "$RELEASE_TAG" --source-commit "$SOURCE_COMMIT"
 
   publish-release:
+    if: >-
+      !cancelled() && needs.prepare-release.result == 'success' && needs.build-release.result == 'success'
+      && contains(fromJSON('["success", "skipped"]'), needs.prepare-language-assets.result)
     needs:
       - prepare-release
       - build-release
