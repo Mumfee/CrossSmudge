@@ -74,8 +74,13 @@ class ReleaseArtifactTest(unittest.TestCase):
 
     def test_ci_repository_name_case(self):
         device = v.DEVICES["default"]
-        image = make_image(device, sdk=b"CrossInk")
-        self.assertEqual(v.parse_image(image, device)[1], "CrossInk")
+        for name in ("CrossInk", "CrossSmudge", "my-fork"):
+            with self.subTest(name=name):
+                image = make_image(device, sdk=name.encode())
+                self.assertEqual(v.parse_image(image, device)[1], name)
+        for name in (b"", b"arduino-lib-builder"):
+            with self.subTest(name=name), self.assertRaisesRegex(ValueError, "SDK"):
+                v.parse_image(make_image(device, sdk=name), device)
 
     def test_wrong_chip_board_and_same_board_wrong_sdk(self):
         device = v.DEVICES["x4-pro"]
